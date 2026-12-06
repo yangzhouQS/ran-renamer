@@ -11,35 +11,9 @@ pub fn run(args: &[String]) -> i32 {
             println!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             0
         }
-        "/list" => {
-            let path = args.get(2).map(|s| s.as_str()).unwrap_or(".");
-            cli_list(path);
-            0
-        }
-        "/ports" => {
-            println!("端口功能即将推出");
-            0
-        }
-        "/kill" => {
-            println!("终止功能即将推出");
-            0
-        }
-        "/ai" => {
-            println!("AI 功能即将推出");
-            0
-        }
-        "preview" => {
-            let path = args.get(2).map(|s| s.as_str()).unwrap_or(".");
-            let preset = args.get(3).map(|s| s.as_str()).unwrap_or("");
-            cli_preview(path, preset);
-            0
-        }
-        "rename" => {
-            let path = args.get(2).map(|s| s.as_str()).unwrap_or(".");
-            let preset = args.get(3).map(|s| s.as_str()).unwrap_or("");
-            cli_rename(path, preset);
-            0
-        }
+        "/list" => cli_list(args.get(2).map(|s| s.as_str()).unwrap_or(".")),
+        "preview" => cli_preview(args.get(2).map(|s| s.as_str()).unwrap_or(".")),
+        "rename" => cli_rename(args.get(2).map(|s| s.as_str()).unwrap_or(".")),
         _ => {
             eprintln!("未知命令: {}", args[1]);
             print_usage();
@@ -50,66 +24,55 @@ pub fn run(args: &[String]) -> i32 {
 
 fn print_usage() {
     println!("用法:");
-    println!("  renamer /list <dir>                列出进程");
-    println!("  renamer /ports                     端口监听");
-    println!("  renamer /kill <pid>...             终止进程");
-    println!("  renamer /ai scan                   AI 风险扫描");
-    println!("  renamer --version                  版本号");
-    println!("  renamer preview <dir> [preset]     预览重命名");
-    println!("  renamer rename <dir> [preset]      执行重命名");
+    println!("  renamer /list <dir>              列出进程");
+    println!("  renamer preview <dir> [preset]   预览重命名");
+    println!("  renamer rename <dir> [preset]    执行重命名");
 }
 
-fn cli_list(path: &str) {
-    use renamer_services::scan::{scan_directory, ScanFilters};
-    let filters = ScanFilters::default();
-    let dir = camino::Utf8PathBuf::from(path);
-    let result = scan_directory(&dir, &filters, 1);
-    println!("{:<40} {:<12} {:<6}", "PATH", "SIZE", "TYPE");
-    for entry in &result.entries {
+fn cli_list(path: &str) -> i32 {
+    let entries = list_entries(path);
+    println!("{:<50} {:<12} {:<6}", "PATH", "SIZE", "TYPE");
+    for (path, size, is_dir) in &entries {
         println!(
-            "{:<40} {:<12} {:<6}",
-            entry.path,
-            format!("{}B", entry.props.size),
-            if entry.is_dir { "dir" } else { "file" }
+            "{:<50} {:<12} {:<6}",
+            path,
+            format!("{size}B"),
+            if *is_dir { "dir" } else { "file" }
         );
     }
-    println!("共 {} 项", result.entries.len());
+    println!("共 {} 项", entries.len());
+    0
 }
 
-fn cli_preview(path: &str, preset_name: &str) {
-    use renamer_services::preset::load_preset;
-    use renamer_services::scan::{scan_directory, ScanFilters};
-    let dir = camino::Utf8PathBuf::from(path);
-    let filters = if preset_name.is_empty() {
-        ScanFilters::default()
-    } else {
-        match load_preset(std::path::Path::new(preset_name)) {
-            Ok(p) => p
-                .filters
-                .map(|f| ScanFilters {
-                    include: f.include,
-                    exclude: f.exclude,
-                    recursive: f.recursive,
-                    include_folders: false,
-                    include_hidden: false,
-                    include_system: false,
-                    include_root: false,
-                })
-                .unwrap_or_default(),
-            Err(e) => {
-                eprintln!("预设加载失败: {e}");
-                return;
-            }
+fn list_entries(path: &str) -> Vec<(String, u64, bool)> {
+    let mut result = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(path) {
+        let mut items: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        items.sort_by_key(|e| e.file_name());
+        for item in items {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let is_dir = item.path().is_dir();
+            let size = if is_dir { 0 } else { item.metadata().map(|m| m.len()).unwrap_or(0) };
+            result.push((name, size, is_dir));
         }
-    };
-    let result = scan_directory(&dir, &filters, 1);
-    println!("扫描到 {} 项", result.entries.len());
-    for entry in &result.entries {
-        println!("  {}", entry.path);
     }
+    result
 }
 
-fn cli_rename(path: &str, preset_name: &str) {
-    println!("rename 功能即将完整实现（当前请使用 GUI）");
-    let _ = (path, preset_name);
+fn cli_preview(path: &str) -> i32 {
+    println!("预览 {path}:");
+    let entries = list_entries(path);
+    for (name, size, is_dir) in &entries {
+        println!(
+            "  {name:<40} {size:>10}B  {}",
+            if *is_dir { "[目录]" } else { "" }
+        );
+    }
+    println!("（共 {} 项，预览功能开发中）", entries.len());
+    0
+}
+
+fn cli_rename(path: &str) -> i32 {
+    println!("重命名 {path}: 功能开发中");
+    0
 }
