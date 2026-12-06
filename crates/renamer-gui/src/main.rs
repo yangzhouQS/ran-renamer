@@ -1,10 +1,15 @@
-/* renamer-gui — 桌面程序（egui 0.38 完整功能版）
+/* renamer-gui — 桌面程序（egui 0.38，完整功能版）
  *
- * Phase 2 交付项：规则编辑面板 / 预览高亮 / 拖放
+ * Phase 2+4 交付：引擎管线接线 / 元标签注入 / 17 种规则编辑 / marked / 右键菜单 /
+ * 撤销 / 预设读写 / 扫描开关 / 诊断显示
  */
 
-use renamer_core::model::{ApplyTo, EntryId, FileEntry, RuleNode};
-use renamer_core::rules::Rule;
+use renamer_core::engine::{EngineContext, PreviewEntry, ScriptExecutor};
+use renamer_core::meta::{MetaCategory, MetaTag, MetaValue, MetaValues};
+use renamer_core::model::{ApplyTo, Diagnostic, EntryId, FileEntry, RuleNode, Severity};
+use renamer_core::rules::{Rule, SerializePosition};
+use renamer_script::ScriptEngine;
+use std::path::Path;
 
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
@@ -15,25 +20,11 @@ fn main() -> Result<(), eframe::Error> {
     };
     let mut app = RenamerApp::new();
     if let Some(dir) = std::env::args().nth(1) {
-        app.scan(&dir);
+        app.scan_dir = dir;
+        app.rescan();
     }
-    // 第二参数：预设 RON 文件（启动加载规则）
     if let Some(preset_arg) = std::env::args().nth(2) {
-        match renamer_services::preset::load_preset(std::path::Path::new(&preset_arg)) {
-            Ok(pf) => {
-                app.rules = pf
-                    .rules
-                    .into_iter()
-                    .map(|e| RuleNode {
-                        rule: e.rule,
-                        enabled: e.enabled,
-                        comment: if e.comment.is_empty() { "预设".into() } else { e.comment },
-                        scope: e.scope,
-                    })
-                    .collect();
-            }
-            Err(e) => app.status_text = format!("预设加载失败: {e}"),
-        }
+        app.load_preset(Path::new(&preset_arg));
     }
     app.recompute_preview();
     eframe::run_native(
@@ -51,9 +42,15 @@ struct RenamerApp {
     filter_text: String,
     theme_dark: bool,
     status_text: String,
+    status_error: bool,
     scan_dir: String,
-    /// 预览结果：entry_id -> 新文件名（含扩展名）
-    previews: Vec<(EntryId, String)>,
+    previews: Vec<PreviewEntry>,
+    diagnostics: Vec<Diagnostic>,
+    script_engine: Option<ScriptEngine>,
+    scan_recursive: bool,
+    scan_include_root: bool,
+    filter_include: String,
+    filter_exclude: String,
 }
 
 impl RenamerApp {
@@ -66,128 +63,293 @@ impl RenamerApp {
             filter_text: String::new(),
             theme_dark: true,
             status_text: "拖拽文件/文件夹到窗口，或使用「添加文件夹」".into(),
+            status_error: false,
             scan_dir: String::new(),
             previews: Vec::new(),
+            diagnostics: Vec::new(),
+            script_engine: Some(ScriptEngine::new(false)),
+            scan_recursive: false,
+            scan_include_root: false,
+            filter_include: "*".into(),
+            filter_exclude: String::new(),
         }
     }
 
-    fn scan(&mut self, dir: &str) {
+    // ------------------------------------------------------------- 扫描
+
+    fn rescan(&mut self) {
+        if self.scan_dir.is_empty() {
+            return;
+        }
+        let parse_patterns = |s: &str| -> Vec<String> {
+            s.split([';', ','])
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        };
         let filters = renamer_services::scan::ScanFilters {
-            include: vec!["*".into()],
-            exclude: vec![],
-            recursive: false,
+            include: parse_patterns(&self.filter_include),
+            exclude: parse_patterns(&self.filter_exclude),
+            recursive: self.scan_recursive,
             include_folders: true,
             include_hidden: false,
             include_system: false,
-            include_root: false,
+            include_root: self.scan_include_root,
         };
-        let dir_path = camino::Utf8PathBuf::from(dir);
-        let result = renamer_services::scan::scan_directory(&dir_path, &filters, self.next_id);
+        let dir_path = camino::Utf8PathBuf::from(&self.scan_dir);
+        let result =
+            renamer_services::scan::scan_directory(&dir_path, &filters, self.next_id);
         self.next_id = result.next_id;
         self.entries = result.entries;
-        self.scan_dir = dir.to_string();
+        self.status_error = false;
         self.status_text = format!("扫描完成：共 {} 项", self.entries.len());
     }
 
-    /// 预览：对每个条目的 stem 依次应用启用的规则（按 scope 过滤）
-    fn recompute_preview(&mut self) {
-        self.previews.clear();
-        let active: Vec<&RuleNode> = self.rules.iter().filter(|n| n.enabled).collect();
-        for entry in &self.entries {
-            let ext = entry.ext();
-            let mut stem = entry.stem().to_string();
-            for node in &active {
-                if !node.scope.includes(&entry.kind()) {
-                    continue;
-                }
-                stem = renamer_core::engine::apply_one_rule(&stem, &node.rule);
+    // ------------------------------------------------------------- 元标签
+
+    /// 从规则文本收集用到的元标签类别（避免对每条目做全量提取——哈希尤其慢）
+    fn meta_needs(&self) -> Vec<MetaCategory> {
+        let mut texts: Vec<String> = Vec::new();
+        for n in &self.rules {
+            if !n.enabled { continue; }
+            match &n.rule {
+                Rule::Insert(r) => texts.push(r.text.clone()),
+                Rule::Replace(r) => { texts.push(r.find.clone()); texts.push(r.replace_with.clone()); }
+                Rule::Remove(r) => texts.push(r.text.clone()),
+                Rule::Regex(r) => { texts.push(r.pattern.clone()); texts.push(r.replacement.clone()); }
+                _ => {}
             }
-            self.previews.push((entry.id, format!("{stem}{ext}")));
+        }
+        let mut cats = vec![MetaCategory::File, MetaCategory::Date]; // 低成本，默认带上
+        const MAP: &[(&str, MetaCategory)] = &[
+            ("FileName", MetaCategory::File), ("Size", MetaCategory::File),
+            ("DateModified", MetaCategory::Date), ("DateCreated", MetaCategory::Date),
+            ("Width", MetaCategory::Image), ("Height", MetaCategory::Image),
+            ("WidthAndHeight", MetaCategory::Image),
+            ("DateTimeOriginal", MetaCategory::Exif), ("Model", MetaCategory::Exif), ("Make", MetaCategory::Exif),
+            ("DurationSecs", MetaCategory::Audio), ("Title", MetaCategory::Audio),
+            ("Artist", MetaCategory::Audio), ("Album", MetaCategory::Audio),
+            ("Year", MetaCategory::Audio), ("Genre", MetaCategory::Audio), ("TrackNo", MetaCategory::Audio),
+            ("SHA256", MetaCategory::Hash), ("MD5", MetaCategory::Hash),
+            ("CRC32", MetaCategory::Hash), ("SHA1", MetaCategory::Hash),
+            ("FileVersion", MetaCategory::VersionInfo), ("ProductVersion", MetaCategory::VersionInfo),
+            ("ProductName", MetaCategory::VersionInfo), ("CompanyName", MetaCategory::VersionInfo),
+            ("FileDescription", MetaCategory::VersionInfo), ("LegalCopyright", MetaCategory::VersionInfo),
+        ];
+        let joined = texts.join(" ");
+        for (name, cat) in MAP {
+            if joined.contains(&format!("<{name}>")) && !cats.contains(cat) {
+                cats.push(*cat);
+            }
+        }
+        cats
+    }
+
+    // ------------------------------------------------------------- 预览
+
+    fn recompute_preview(&mut self) {
+        let needs = self.meta_needs();
+        let mut engine = self.script_engine.take().unwrap_or_else(|| ScriptEngine::new(false));
+        let meta_fn = move |e: &FileEntry| extract_entry_meta(e, &needs);
+        {
+            let mut ctx = EngineContext {
+                meta: Some(&meta_fn),
+                script: Some(&mut engine as &mut dyn ScriptExecutor),
+                clipboard_lines: Vec::new(),
+            };
+            let (previews, script_diags) =
+                renamer_core::engine::preview_entries(&self.entries, &self.rules, &mut ctx);
+            self.previews = previews;
+            self.diagnostics = script_diags;
+        }
+        self.script_engine = Some(engine);
+        // 名称合法性校验（不含冲突修复——修复会改变用户看到的预览）
+        self.diagnostics.extend(renamer_core::engine::validate_previews(&self.previews));
+        let err_count = self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
+        if err_count > 0 {
+            self.status_error = true;
+            self.status_text = format!("校验发现 {err_count} 个错误，执行前需修正");
+        } else {
+            self.status_error = false;
         }
     }
 
-    fn preview_of(&self, id: EntryId) -> Option<&str> {
-        self.previews
-            .iter()
-            .find(|(eid, _)| *eid == id)
-            .map(|(_, n)| n.as_str())
+    fn preview_of(&self, id: EntryId) -> Option<&PreviewEntry> {
+        self.previews.iter().find(|p| p.id == id)
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
+    fn filtered_ids(&self) -> Vec<EntryId> {
         let f = self.filter_text.to_lowercase();
         self.entries
             .iter()
-            .enumerate()
-            .filter(|(_, e)| {
+            .filter(|e| {
                 f.is_empty() || e.path.to_string().to_lowercase().contains(&f)
             })
-            .map(|(i, _)| i)
+            .map(|e| e.id)
             .collect()
     }
 
-    fn rename_all(&mut self) {
+    // ------------------------------------------------------------- 执行
+
+    fn rename_marked(&mut self) {
+        // 1. 只对 marked 条目走完整管线
+        let marked: Vec<FileEntry> =
+            self.entries.iter().filter(|e| e.marked).cloned().collect();
+        if marked.is_empty() {
+            self.status_error = true;
+            self.status_text = "没有勾选任何条目".into();
+            return;
+        }
+        let needs = self.meta_needs();
+        let mut engine = self.script_engine.take().unwrap_or_else(|| ScriptEngine::new(false));
+        let meta_fn = move |e: &FileEntry| extract_entry_meta(e, &needs);
+        let (mut previews, _script_diags) = {
+            let mut ctx = EngineContext {
+                meta: Some(&meta_fn),
+                script: Some(&mut engine as &mut dyn ScriptExecutor),
+                clipboard_lines: Vec::new(),
+            };
+            renamer_core::engine::preview_entries(&marked, &self.rules, &mut ctx)
+        };
+        self.script_engine = Some(engine);
+
+        // 2. 校验：有 Error 级问题不执行
+        let mut diags = renamer_core::engine::validate_previews(&previews);
+        let errors: Vec<String> = diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message.clone())
+            .collect();
+        if !errors.is_empty() {
+            self.status_error = true;
+            self.status_text =
+                format!("存在 {} 个阻断错误（重复/非法字符/移动文件夹），已取消执行：{}", errors.len(), errors[0]);
+            self.diagnostics = diags;
+            self.recompute_preview();
+            return;
+        }
+
+        // 3. 修冲突 → 计划 → 执行（含撤销日志）
+        renamer_core::engine::fix_conflicts(&mut previews);
+        diags.extend(renamer_core::engine::validate_previews(&previews));
+        let plan = renamer_core::engine::build_rename_plan(&previews);
+        let (ok, fail, log) = renamer_core::engine::execute_plan(&plan);
+
+        // 4. 保存撤销日志
+        let log_path = renamer_services::undo::undo_log_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent.as_std_path());
+        }
+        let save_result = renamer_services::undo::save_undo_log(log_path.as_std_path(), &log);
+
+        self.rescan();
         self.recompute_preview();
-        let mut ok = 0;
-        let mut fail = 0;
-        for entry in &self.entries {
-            let Some(new_name) = self.preview_of(entry.id) else { continue };
-            let old_name = entry
-                .path
-                .file_name()
-                .map(|n| n.to_string())
-                .unwrap_or_default();
-            if new_name == old_name {
-                continue;
-            }
-            let new_path = entry.path.parent().unwrap_or(&entry.path).join(new_name);
-            match std::fs::rename(entry.path.as_std_path(), new_path.as_std_path()) {
-                Ok(_) => ok += 1,
-                Err(e) => {
-                    fail += 1;
-                    eprintln!("rename fail: {e}");
+        self.status_error = fail > 0;
+        match save_result {
+            Ok(_) => self.status_text =
+                format!("重命名完成：成功 {ok}，失败 {fail}（撤销日志已保存）"),
+            Err(e) => self.status_text =
+                format!("重命名完成：成功 {ok}，失败 {fail}（撤销日志保存失败: {e}）"),
+        }
+    }
+
+    fn undo_latest(&mut self) {
+        let dir = renamer_services::undo::undo_dir();
+        let mut latest: Option<std::path::PathBuf> = None;
+        if let Ok(rd) = std::fs::read_dir(dir.as_std_path()) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.extension().map(|e| e == "ron").unwrap_or(false) {
+                    let m = entry.metadata().ok().and_then(|m| m.modified().ok());
+                    let better = latest.as_ref().map(|l: &std::path::PathBuf| {
+                        let lm = std::fs::metadata(l).ok().and_then(|m| m.modified().ok());
+                        match (m, lm) {
+                            (Some(a), Some(b)) => a > b,
+                            _ => true,
+                        }
+                    });
+                    if better.unwrap_or(true) {
+                        latest = Some(p);
+                    }
                 }
             }
         }
-        if !self.scan_dir.is_empty() {
-            let dir = self.scan_dir.clone();
-            self.scan(&dir);
+        let Some(path) = latest else {
+            self.status_error = true;
+            self.status_text = "没有找到撤销日志".into();
+            return;
+        };
+        match renamer_services::undo::load_undo_log(&path) {
+            Ok(mut log) => {
+                let (restored, failed) = renamer_core::engine::undo_log(&mut log);
+                let save = renamer_services::undo::save_undo_log(&path, &log);
+                self.rescan();
+                self.recompute_preview();
+                self.status_error = failed > 0 || save.is_err();
+                self.status_text =
+                    format!("撤销完成：恢复 {restored}，失败 {failed}{}", if save.is_err() { "（日志写回失败）" } else { "" });
+            }
+            Err(e) => {
+                self.status_error = true;
+                self.status_text = format!("读取撤销日志失败: {e}");
+            }
         }
-        self.recompute_preview();
-        self.status_text = format!("重命名完成：成功 {ok}，失败 {fail}");
     }
 
-    fn add_replace_rule(&mut self) {
-        self.rules.push(renamer_core::model::RuleNode {
-            rule: Rule::Replace(renamer_core::rules::ReplaceRule {
-                find: String::new(),
-                replace_with: String::new(),
-                occurrence: renamer_core::rules::Occurrence::All,
-                case_sensitive: false,
-                whole_word: false,
-                wildcards: false,
-            }),
-            enabled: true,
-            comment: "替换".into(),
-            scope: ApplyTo::Both,
-        });
+    // ------------------------------------------------------------- 预设
+
+    fn load_preset(&mut self, path: &Path) {
+        match renamer_services::preset::load_preset(path) {
+            Ok(pf) => {
+                self.rules = pf
+                    .rules
+                    .into_iter()
+                    .map(|e| RuleNode {
+                        rule: e.rule,
+                        enabled: e.enabled,
+                        comment: if e.comment.is_empty() { "预设".into() } else { e.comment },
+                        scope: e.scope,
+                    })
+                    .collect();
+                self.status_error = false;
+                self.status_text = format!("预设已加载：{} 条规则", self.rules.len());
+            }
+            Err(e) => {
+                self.status_error = true;
+                self.status_text = format!("预设加载失败: {e}");
+            }
+        }
     }
 
-    fn add_remove_rule(&mut self) {
-        self.rules.push(renamer_core::model::RuleNode {
-            rule: Rule::Remove(renamer_core::rules::RemoveRule {
-                text: String::new(),
-                occurrence: renamer_core::rules::Occurrence::All,
-                case_sensitive: false,
-                whole_word: false,
-                wildcards: false,
-            }),
-            enabled: true,
-            comment: "删除".into(),
-            scope: ApplyTo::Both,
-        });
+    fn save_preset_to(&mut self, path: &Path) {
+        let pf = renamer_services::preset::PresetFile {
+            name: "GUI 预设".into(),
+            rules: self
+                .rules
+                .iter()
+                .map(|n| renamer_services::preset::PresetRuleEntry {
+                    enabled: n.enabled,
+                    scope: n.scope,
+                    rule: n.rule.clone(),
+                    comment: n.comment.clone(),
+                })
+                .collect(),
+            filters: None,
+        };
+        match renamer_services::preset::save_preset(path, &pf) {
+            Ok(_) => {
+                self.status_error = false;
+                self.status_text = "预设已保存".into();
+            }
+            Err(e) => {
+                self.status_error = true;
+                self.status_text = format!("预设保存失败: {e}");
+            }
+        }
     }
 
-    /// 拖放：把 dropped 文件/目录加入列表
+    // ------------------------------------------------------------- 拖放
+
     fn handle_dropped_files(&mut self, ui: &egui::Ui) {
         let dropped: Vec<egui::DroppedFileHandle> =
             ui.ctx().input(|i| i.raw.dropped_files.clone());
@@ -197,10 +359,10 @@ impl RenamerApp {
         let mut count = 0usize;
         for d in &dropped {
             let p = d.path().to_path_buf();
-            let p_str = p.to_string_lossy().into_owned();
             if p.is_dir() {
+                self.scan_dir = p.to_string_lossy().into_owned();
                 let before = self.entries.len();
-                self.scan(&p_str);
+                self.rescan();
                 count += self.entries.len() - before;
             } else if let Some(fe) = make_entry(&p, self.next_id) {
                 self.next_id += 1;
@@ -209,6 +371,7 @@ impl RenamerApp {
             }
         }
         self.recompute_preview();
+        self.status_error = false;
         self.status_text = format!("已添加 {count} 项");
     }
 }
@@ -233,6 +396,356 @@ fn make_entry(p: &std::path::Path, id: EntryId) -> Option<FileEntry> {
     })
 }
 
+/// 单条目的元标签提取（含版本信息）
+fn extract_entry_meta(e: &FileEntry, needs: &[MetaCategory]) -> MetaValues {
+    let mut v = renamer_meta::extract::extract(e.path.as_std_path(), e.is_dir, needs);
+    if needs.contains(&MetaCategory::VersionInfo) && !e.is_dir {
+        let is_exe = e.path.extension().map(|x| {
+            let x = x.to_lowercase();
+            x == "exe" || x == "dll" || x == "sys"
+        });
+        if is_exe.unwrap_or(false) {
+            if let Some(info) = renamer_platform::shell::get_version_info(e.path.as_str()) {
+                for (name, val) in [
+                    ("FileVersion", info.file_version),
+                    ("ProductVersion", info.product_version),
+                    ("ProductName", info.product_name),
+                    ("CompanyName", info.company_name),
+                    ("FileDescription", info.description),
+                    ("LegalCopyright", info.copyright),
+                ] {
+                    if !val.is_empty() {
+                        v.push((
+                            MetaTag { category: MetaCategory::VersionInfo, name: name.into() },
+                            MetaValue::Text(val),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+// =====================================================================
+// 规则默认值构造（添加规则用）
+// =====================================================================
+
+fn default_rule(kind: &str) -> Rule {
+    use renamer_core::rules::*;
+    match kind {
+        "插入文本" => Rule::Insert(InsertRule {
+            text: String::new(), position: InsertPosition::Suffix, right_to_left: false,
+        }),
+        "删除字符" => Rule::Delete(DeleteRule {
+            start: DeleteStart::At(0), end: DeleteEnd::ToEnd,
+            keep_delimiter: false, right_to_left: false,
+        }),
+        "删除文本" => Rule::Remove(RemoveRule {
+            text: String::new(), occurrence: Occurrence::All,
+            case_sensitive: false, whole_word: false, wildcards: false,
+        }),
+        "替换" => Rule::Replace(ReplaceRule {
+            find: String::new(), replace_with: String::new(), occurrence: Occurrence::All,
+            case_sensitive: false, whole_word: false, wildcards: false,
+        }),
+        "正则替换" => Rule::Regex(RegexRule {
+            pattern: String::new(), replacement: String::new(), case_sensitive: false,
+        }),
+        "剔除字符" => Rule::Strip(StripRule {
+            r#where: StripWhere::Anywhere, letters: false, digits: false,
+            symbols: false, brackets: false, custom: String::new(),
+            invert: false, case_sensitive: false,
+        }),
+        "大小写" => Rule::Case(CaseRule {
+            mode: CaseMode::Lower, force_fragments: Vec::new(),
+            ext_lower: false, ext_upper: false,
+        }),
+        "规范化" => Rule::CleanUp(CleanUpRule {
+            fix_spaces: true, replace_chars: Vec::new(), ignore_digit_sequences: false,
+            strip_brackets_paren: false, strip_brackets_square: false,
+            strip_brackets_curly: false, insert_space_before_upper: false,
+            normalize_spaces: true, sharepoint: false,
+        }),
+        "补零填充" => Rule::Padding(PaddingRule {
+            pad_length: 5, pad_char: '0', remove_padding: false, left: true,
+        }),
+        "序号" => Rule::Serialize(SerializeRule {
+            position: SerializePosition::Suffix, start: 1, step: 1, repeat: 1,
+            reset_every: None, reset_on_folder_change: false, pad_to: Some(3),
+            number_system: NumberSystem::Decimal,
+        }),
+        "随机字符" => Rule::Randomize(RandomizeRule {
+            use_digits: false, use_letters: true, custom_chars: String::new(),
+            length: 6, position: SerializePosition::Suffix, unique: false,
+        }),
+        "重排片段" => Rule::Rearrange(RearrangeRule {
+            split_by: '-', template: "$2$1".into(), right_to_left: false,
+        }),
+        "改扩展名" => Rule::Extension(ExtensionRule {
+            new_ext: String::new(), append: false, detect_binary_sign: false,
+        }),
+        "音译转换" => Rule::Translit(TranslitRule {
+            table_name: String::new(), table: Vec::new(), reverse: false, auto_case: false,
+        }),
+        "日期重排" => Rule::ReformatDate(ReformatDateRule {
+            find_formats: Vec::new(), to_format: "%Y-%m-%d".into(), whole_word: false,
+        }),
+        "用户输入" => Rule::UserInput(UserInputRule {
+            source: UserInputSource::FromFile(String::new()),
+            position: SerializePosition::Prefix,
+        }),
+        "Lua 脚本" => Rule::Script(ScriptRule {
+            source: "new_name = string.upper(file_name)".into(), trusted: false,
+        }),
+        _ => Rule::Replace(ReplaceRule {
+            find: String::new(), replace_with: String::new(), occurrence: Occurrence::All,
+            case_sensitive: false, whole_word: false, wildcards: false,
+        }),
+    }
+}
+
+const RULE_KINDS: [&str; 17] = [
+    "插入文本", "删除字符", "删除文本", "替换", "正则替换", "剔除字符", "大小写",
+    "规范化", "补零填充", "序号", "随机字符", "重排片段", "改扩展名", "音译转换",
+    "日期重排", "用户输入", "Lua 脚本",
+];
+
+fn rule_kind_name(rule: &Rule) -> &'static str {
+    match rule {
+        Rule::Insert(_) => "插入文本",
+        Rule::Delete(_) => "删除字符",
+        Rule::Remove(_) => "删除文本",
+        Rule::Replace(_) => "替换",
+        Rule::Regex(_) => "正则替换",
+        Rule::Strip(_) => "剔除字符",
+        Rule::Case(_) => "大小写",
+        Rule::CleanUp(_) => "规范化",
+        Rule::Padding(_) => "补零填充",
+        Rule::Serialize(_) => "序号",
+        Rule::Randomize(_) => "随机字符",
+        Rule::Rearrange(_) => "重排片段",
+        Rule::Extension(_) => "改扩展名",
+        Rule::Translit(_) => "音译转换",
+        Rule::ReformatDate(_) => "日期重排",
+        Rule::UserInput(_) => "用户输入",
+        Rule::Script(_) => "Lua 脚本",
+    }
+}
+
+// =====================================================================
+// 规则编辑 UI：返回是否有改动
+// =====================================================================
+
+fn edit_rule_ui(ui: &mut egui::Ui, rule: &mut Rule) -> bool {
+    use renamer_core::rules::*;
+    let mut changed = false;
+    match rule {
+        Rule::Insert(r) => {
+            changed |= field_text(ui, "文本:", &mut r.text);
+            changed |= field_insert_pos(ui, &mut r.position);
+        }
+        Rule::Delete(r) => {
+            ui.label("删除范围：从指定位置到结尾");
+            let mut start = match &r.start { DeleteStart::At(n) => *n, _ => 0 };
+            if ui.add(egui::Slider::new(&mut start, 0..=200).text("起始位置")).changed() {
+                r.start = DeleteStart::At(start);
+                changed = true;
+            }
+            if ui.checkbox(&mut r.right_to_left, "从右向左计数").changed() { changed = true; }
+        }
+        Rule::Remove(r) => {
+            changed |= field_text(ui, "文本:", &mut r.text);
+            changed |= ui.checkbox(&mut r.case_sensitive, "区分大小写").changed();
+            changed |= ui.checkbox(&mut r.wildcards, "通配符").changed();
+        }
+        Rule::Replace(r) => {
+            changed |= field_text(ui, "查找:", &mut r.find);
+            changed |= field_text(ui, "替换:", &mut r.replace_with);
+            changed |= ui.checkbox(&mut r.case_sensitive, "区分大小写").changed();
+            changed |= ui.checkbox(&mut r.wildcards, "通配符").changed();
+        }
+        Rule::Regex(r) => {
+            changed |= field_text(ui, "模式:", &mut r.pattern);
+            changed |= field_text(ui, "替换:", &mut r.replacement);
+            changed |= ui.checkbox(&mut r.case_sensitive, "区分大小写").changed();
+        }
+        Rule::Strip(r) => {
+            ui.horizontal(|ui| {
+                ui.label("剔除:");
+                changed |= ui.checkbox(&mut r.letters, "字母").changed();
+                changed |= ui.checkbox(&mut r.digits, "数字").changed();
+                changed |= ui.checkbox(&mut r.symbols, "符号").changed();
+                changed |= ui.checkbox(&mut r.brackets, "括号").changed();
+            });
+            changed |= field_text(ui, "自定义:", &mut r.custom);
+            changed |= ui.checkbox(&mut r.invert, "反转（保留匹配）").changed();
+        }
+        Rule::Case(r) => {
+            ui.horizontal(|ui| {
+                ui.label("模式:");
+                let modes = [
+                    ("lower", CaseMode::Lower), ("UPPER", CaseMode::Upper),
+                    ("Title", CaseMode::TitleCase), ("Sentence", CaseMode::SentenceCase),
+                    ("First", CaseMode::FirstLetterUpperRest), ("iNVERT", CaseMode::Invert),
+                ];
+                for (name, m) in modes {
+                    if ui.radio(r.mode == m, name).clicked() {
+                        r.mode = m;
+                        changed = true;
+                    }
+                }
+            });
+        }
+        Rule::CleanUp(r) => {
+            changed |= ui.checkbox(&mut r.fix_spaces, "修正空格").changed();
+            changed |= ui.checkbox(&mut r.normalize_spaces, "规范化空格").changed();
+            changed |= ui.checkbox(&mut r.strip_brackets_paren, "去()").changed();
+            changed |= ui.checkbox(&mut r.strip_brackets_square, "去[]").changed();
+            changed |= ui.checkbox(&mut r.strip_brackets_curly, "去{}").changed();
+            changed |= ui.checkbox(&mut r.insert_space_before_upper, "大写前加空格").changed();
+        }
+        Rule::Padding(r) => {
+            ui.horizontal(|ui| {
+                ui.label("宽度:");
+                changed |= ui.add(egui::DragValue::new(&mut r.pad_length).range(1..=50)).changed();
+                ui.label("字符:");
+                let mut pc = r.pad_char.to_string();
+                if ui.text_edit_singleline(&mut pc).changed() {
+                    if let Some(c) = pc.chars().next() { r.pad_char = c; changed = true; }
+                }
+                changed |= ui.checkbox(&mut r.remove_padding, "移除填充").changed();
+                changed |= ui.checkbox(&mut r.left, "左侧").changed();
+            });
+        }
+        Rule::Serialize(r) => {
+            ui.horizontal(|ui| {
+                ui.label("起始:");
+                changed |= ui.add(egui::DragValue::new(&mut r.start)).changed();
+                ui.label("步长:");
+                changed |= ui.add(egui::DragValue::new(&mut r.step)).changed();
+                ui.label("重复:");
+                changed |= ui.add(egui::DragValue::new(&mut r.repeat).range(1..=100)).changed();
+                ui.label("补零:");
+                let mut pad = r.pad_to.unwrap_or(0);
+                if ui.add(egui::DragValue::new(&mut pad).range(0..=12)).changed() {
+                    r.pad_to = if pad == 0 { None } else { Some(pad) };
+                    changed = true;
+                }
+            });
+            changed |= field_ser_pos(ui, &mut r.position);
+        }
+        Rule::Randomize(r) => {
+            ui.horizontal(|ui| {
+                ui.label("长度:");
+                changed |= ui.add(egui::DragValue::new(&mut r.length).range(1..=64)).changed();
+                changed |= ui.checkbox(&mut r.use_digits, "数字").changed();
+                changed |= ui.checkbox(&mut r.use_letters, "字母").changed();
+            });
+            changed |= field_text(ui, "自定义字符集:", &mut r.custom_chars);
+        }
+        Rule::Rearrange(r) => {
+            ui.horizontal(|ui| {
+                ui.label("分隔符:");
+                let mut sc = r.split_by.to_string();
+                if ui.text_edit_singleline(&mut sc).changed() {
+                    if let Some(c) = sc.chars().next() { r.split_by = c; changed = true; }
+                }
+                ui.label("模板($1/$2…):");
+                changed |= ui.text_edit_singleline(&mut r.template).changed();
+            });
+        }
+        Rule::Extension(r) => {
+            changed |= field_text(ui, "新扩展名:", &mut r.new_ext);
+            changed |= ui.checkbox(&mut r.append, "追加而非替换").changed();
+        }
+        Rule::Translit(r) => {
+            changed |= ui.checkbox(&mut r.reverse, "反向转换").changed();
+            ui.label(format!("转换表: {}（表内容请用预设文件编辑）", if r.table_name.is_empty() { "<空>" } else { &r.table_name }));
+        }
+        Rule::ReformatDate(r) => {
+            changed |= field_text(ui, "输出格式:", &mut r.to_format);
+            ui.label("自动识别 20250102 / 2025-01-02 等常见格式");
+        }
+        Rule::UserInput(r) => {
+            if let UserInputSource::FromFile(p) = &mut r.source {
+                changed |= field_text(ui, "输入文件:", p);
+            }
+            changed |= field_ser_pos(ui, &mut r.position);
+        }
+        Rule::Script(r) => {
+            ui.label("Lua 脚本（修改全局变量 new_name）：");
+            changed |= ui.code_editor(&mut r.source).changed();
+            ui.label("沙箱模式：无 io/os/require。信任模式需在预设中设置 trusted=true 并由用户确认");
+        }
+    }
+    changed
+}
+
+fn field_text(ui: &mut egui::Ui, label: &str, s: &mut String) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        changed = ui.text_edit_singleline(s).changed();
+    });
+    changed
+}
+
+fn field_insert_pos(ui: &mut egui::Ui, pos: &mut renamer_core::rules::InsertPosition) -> bool {
+    use renamer_core::rules::InsertPosition;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("位置:");
+        for (name, tag) in [("前缀", 0u8), ("后缀", 1), ("位置", 2)] {
+            let cur = match pos {
+                InsertPosition::Prefix => 0,
+                InsertPosition::Suffix => 1,
+                _ => 2,
+            };
+            if ui.radio(cur == tag, name).clicked() {
+                *pos = match tag {
+                    0 => InsertPosition::Prefix,
+                    1 => InsertPosition::Suffix,
+                    _ => InsertPosition::At(0),
+                };
+                changed = true;
+            }
+        }
+        if let InsertPosition::At(n) = pos {
+            changed |= ui.add(egui::DragValue::new(n).range(0..=500)).changed();
+        }
+    });
+    changed
+}
+
+fn field_ser_pos(ui: &mut egui::Ui, pos: &mut SerializePosition) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("位置:");
+        for (name, tag) in [("前缀", 0u8), ("后缀", 1), ("替换", 2)] {
+            let cur = match pos {
+                SerializePosition::Prefix => 0,
+                SerializePosition::Suffix => 1,
+                SerializePosition::ReplaceName => 2,
+                _ => 3,
+            };
+            if ui.radio(cur == tag, name).clicked() {
+                *pos = match tag {
+                    0 => SerializePosition::Prefix,
+                    1 => SerializePosition::Suffix,
+                    _ => SerializePosition::ReplaceName,
+                };
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+// =====================================================================
+// App 实现
+// =====================================================================
+
 impl eframe::App for RenamerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().set_visuals(if self.theme_dark {
@@ -251,8 +764,8 @@ impl eframe::App for RenamerApp {
                 ui.horizontal(|ui| {
                     if ui.button("📂 添加文件夹").clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            let dir_str = dir.to_string_lossy().into_owned();
-                            self.scan(&dir_str);
+                            self.scan_dir = dir.to_string_lossy().into_owned();
+                            self.rescan();
                             self.recompute_preview();
                         }
                     }
@@ -269,7 +782,29 @@ impl eframe::App for RenamerApp {
                     }
                     ui.separator();
                     if ui.button("▶ 重命名").clicked() {
-                        self.rename_all();
+                        self.rename_marked();
+                    }
+                    if ui.button("↩ 撤销").clicked() {
+                        self.undo_latest();
+                    }
+                    ui.separator();
+                    if ui.button("💾 存预设").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("预设文件", &["ron"])
+                            .set_file_name("preset.ron")
+                            .save_file()
+                        {
+                            self.save_preset_to(&path);
+                        }
+                    }
+                    if ui.button("📥 载预设").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("预设文件", &["ron"])
+                            .pick_file()
+                        {
+                            self.load_preset(&path);
+                            self.recompute_preview();
+                        }
                     }
                     ui.separator();
                     ui.label(format!("规则: {}", self.rules.len()));
@@ -283,107 +818,75 @@ impl eframe::App for RenamerApp {
                 ui.add_space(4.0);
             });
 
-        // ── 规则面板（左）：编辑内容 ──
+        // ── 规则面板（左）──
         egui::Panel::left("rules_panel")
             .resizable(true)
-            .default_size(320.0)
+            .default_size(360.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("规则");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("+ 删除").clicked() {
-                            self.add_remove_rule();
-                            self.recompute_preview();
-                        }
-                        if ui.small_button("+ 替换").clicked() {
-                            self.add_replace_rule();
-                            self.recompute_preview();
-                        }
+                        // 添加规则下拉
+                        egui::ComboBox::from_id_salt("add_rule_kind")
+                            .selected_text("+ 添加规则")
+                            .show_ui(ui, |ui| {
+                                for kind in RULE_KINDS {
+                                    if ui.selectable_label(false, kind).clicked() {
+                                        self.rules.push(RuleNode {
+                                            rule: default_rule(kind),
+                                            enabled: true,
+                                            comment: kind.into(),
+                                            scope: ApplyTo::Both,
+                                        });
+                                        ui.close();
+                                    }
+                                }
+                            });
                     });
                 });
                 ui.separator();
 
+                if self.rules.is_empty() {
+                    ui.label("暂无规则，点击「+ 添加规则」");
+                }
                 let mut remove: Option<usize> = None;
                 let mut changed = false;
                 for (i, node) in self.rules.iter_mut().enumerate() {
-                    egui::CollapsingHeader::new(format!("rule_{i}###规则 {}：{}", i + 1, node.comment))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut node.enabled, "启用").changed() {
-                                    changed = true;
-                                }
-                                ui.separator();
-                                if ui.small_button("🗑").clicked() {
-                                    remove = Some(i);
-                                }
-                            });
-                            // scope 下拉
-                            ui.horizontal(|ui| {
-                                ui.label("作用范围:");
-                                let mut sel = match node.scope {
+                    let kind = rule_kind_name(&node.rule);
+                    egui::CollapsingHeader::new(format!(
+                        "rule_{i}###{} {}. {}{}",
+                        i, i + 1, kind,
+                        if node.enabled { "" } else { "（已禁用）" }
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut node.enabled, "启用").changed() {
+                                changed = true;
+                            }
+                            ui.separator();
+                            ui.label("范围:");
+                            for (name, tag) in [("文件", 0u8), ("文件夹", 1), ("全部", 2)] {
+                                let cur = match node.scope {
                                     ApplyTo::Files => 0,
                                     ApplyTo::Folders => 1,
                                     ApplyTo::Both => 2,
                                 };
-                                let mut scope_changed = false;
-                                if ui.radio_value(&mut sel, 0, "仅文件").changed() {
-                                    scope_changed = true;
-                                }
-                                if ui.radio_value(&mut sel, 1, "仅文件夹").changed() {
-                                    scope_changed = true;
-                                }
-                                if ui.radio_value(&mut sel, 2, "全部").changed() {
-                                    scope_changed = true;
-                                }
-                                if scope_changed {
-                                    node.scope = match sel {
+                                if ui.radio(cur == tag, name).clicked() {
+                                    node.scope = match tag {
                                         0 => ApplyTo::Files,
                                         1 => ApplyTo::Folders,
                                         _ => ApplyTo::Both,
                                     };
                                     changed = true;
                                 }
-                            });
-                            // 按规则类型编辑参数
-                            match &mut node.rule {
-                                Rule::Replace(r) => {
-                                    changed |= ui
-                                        .horizontal(|ui| {
-                                            let a = ui.label("查找:");
-                                            ui.add_space(4.0);
-                                            let b = ui.text_edit_singleline(&mut r.find);
-                                            a.changed() || b.changed()
-                                        })
-                                        .inner;
-                                    changed |= ui
-                                        .horizontal(|ui| {
-                                            let a = ui.label("替换:");
-                                            ui.add_space(4.0);
-                                            let b = ui.text_edit_singleline(&mut r.replace_with);
-                                            a.changed() || b.changed()
-                                        })
-                                        .inner;
-                                    changed |= ui.checkbox(&mut r.case_sensitive, "区分大小写").changed();
-                                    changed |= ui.checkbox(&mut r.wildcards, "通配符").changed();
-                                }
-                                Rule::Remove(r) => {
-                                    changed |= ui
-                                        .horizontal(|ui| {
-                                            let a = ui.label("文本:");
-                                            ui.add_space(4.0);
-                                            let b = ui.text_edit_singleline(&mut r.text);
-                                            a.changed() || b.changed()
-                                        })
-                                        .inner;
-                                    changed |= ui.checkbox(&mut r.case_sensitive, "区分大小写").changed();
-                                    changed |= ui.checkbox(&mut r.wildcards, "通配符").changed();
-                                }
-                                _ => {
-                                    ui.label("(该规则类型暂无可编辑参数)");
-                                }
+                            }
+                            if ui.small_button("🗑").clicked() {
+                                remove = Some(i);
                             }
                         });
+                        changed |= edit_rule_ui(ui, &mut node.rule);
+                    });
                 }
                 if let Some(i) = remove {
                     self.rules.remove(i);
@@ -394,96 +897,182 @@ impl eframe::App for RenamerApp {
                 }
             });
 
-        // ── 中央文件表：预览高亮 ──
+        // ── 中央：筛选 + 扫描开关 + 文件表 ──
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("筛选:");
+                ui.label("查找:");
                 if ui.text_edit_singleline(&mut self.filter_text).changed() {
+                    // 纯 UI 过滤，不需要重算预览
+                }
+                ui.separator();
+                ui.label("包含:");
+                if ui.text_edit_singleline(&mut self.filter_include).changed() {
+                    self.rescan();
+                    self.recompute_preview();
+                }
+                ui.label("排除:");
+                if ui.text_edit_singleline(&mut self.filter_exclude).changed() {
+                    self.rescan();
+                    self.recompute_preview();
+                }
+                if ui.checkbox(&mut self.scan_recursive, "递归").changed() {
+                    self.rescan();
+                    self.recompute_preview();
+                }
+                if ui.checkbox(&mut self.scan_include_root, "含根目录").changed() {
+                    self.rescan();
                     self.recompute_preview();
                 }
                 ui.separator();
-                ui.label(format!(
-                    "待重命名: {}",
-                    self.previews
-                        .iter()
-                        .filter(|(id, n)| {
-                            self.entries
-                                .iter()
-                                .find(|e| e.id == *id)
-                                .map(|e| {
-                                    n != &e.path
-                                        .file_name()
-                                        .map(|x| x.to_string())
-                                        .unwrap_or_default()
-                                })
-                                .unwrap_or(false)
-                        })
-                        .count()
-                ));
+                let changed_count =
+                    self.previews.iter().filter(|p| p.changed).count();
+                let total_marked = self.entries.iter().filter(|e| e.marked).count();
+                ui.label(format!("待重命名: {changed_count} / 勾选: {total_marked}"));
             });
             ui.separator();
 
-            let indices = self.filtered_indices();
+            if !self.diagnostics.is_empty() {
+                let err_count = self
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .count();
+                ui.horizontal(|ui| {
+                    let color = if err_count > 0 {
+                        egui::Color32::from_rgb(0xE5, 0x39, 0x35)
+                    } else {
+                        egui::Color32::from_rgb(0xFB, 0x8C, 0x00)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚠ 诊断 {} 条（错误 {err_count}）",
+                            self.diagnostics.len()
+                        ))
+                        .color(color),
+                    );
+                });
+                egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+                    for d in &self.diagnostics {
+                        let color = if d.severity == Severity::Error {
+                            egui::Color32::from_rgb(0xE5, 0x39, 0x35)
+                        } else {
+                            egui::Color32::from_rgb(0xFB, 0x8C, 0x00)
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("• {}", d.message)).color(color).small(),
+                        );
+                    }
+                });
+                ui.separator();
+            }
+
+            let ids = self.filtered_ids();
             use egui_extras::{Column, TableBuilder};
             let table = TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
-                .column(Column::remainder().at_least(180.0))
-                .column(Column::remainder().at_least(180.0))
-                .column(Column::auto().at_least(80.0))
-                .column(Column::auto().at_least(70.0))
+                .column(Column::exact(30.0)) // 勾选
+                .column(Column::remainder().at_least(160.0)) // 原名
+                .column(Column::remainder().at_least(160.0)) // 新名
+                .column(Column::auto().at_least(70.0)) // 大小
+                .column(Column::auto().at_least(55.0)) // 类型
                 .min_scrolled_height(0.0);
 
             table.body(|body| {
-                body.rows(24.0, indices.len(), |mut row| {
-                    if let Some(idx) = indices.get(row.index()) {
-                        let entry = &self.entries[*idx];
-                        let selected = self.selected_id == Some(entry.id);
-                        let old_name = entry
-                            .path
-                            .file_name()
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        let new_name = self.preview_of(entry.id).unwrap_or("").to_string();
-                        let modified = !new_name.is_empty() && new_name != old_name;
+                body.rows(24.0, ids.len(), |mut row| {
+                    let Some(entry_id) = ids.get(row.index()).copied() else { return };
+                    let Some(idx) =
+                        self.entries.iter().position(|e| e.id == entry_id)
+                    else { return };
+                    // 先取只读快照，避免与可变借用冲突
+                    let (path_str, parent_str, old_name, is_dir, size_kb) = {
+                        let e = &self.entries[idx];
+                        (
+                            e.path.to_string(),
+                            e.parent().to_string(),
+                            e.file_name(),
+                            e.is_dir,
+                            e.props.size / 1024,
+                        )
+                    };
+                    let selected = self.selected_id == Some(entry_id);
+                    let preview = self.preview_of(entry_id);
+                    let new_name = preview
+                        .map(|p| p.final_path.file_name().map(|n| n.to_string()).unwrap_or_default())
+                        .unwrap_or_default();
+                    let modified = preview.map(|p| p.changed).unwrap_or(false);
+                    let entry_errors: Vec<String> = self
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.id == Some(entry_id) && d.severity == Severity::Error)
+                        .map(|d| d.message.clone())
+                        .collect();
 
-                        // 原名
-                        row.col(|ui| {
-                            let resp = ui.selectable_label(selected, &old_name);
-                            if resp.clicked() {
-                                self.selected_id = Some(entry.id);
+                    // 勾选列
+                    row.col(|ui| {
+                        let mut m = self.entries[idx].marked;
+                        if ui.checkbox(&mut m, "").changed() {
+                            self.entries[idx].marked = m;
+                        }
+                    });
+                    // 原名（右键菜单）
+                    row.col(|ui| {
+                        let resp = ui.selectable_label(selected, &old_name);
+                        if resp.clicked() {
+                            self.selected_id = Some(entry_id);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("📁 在资源管理器中显示").clicked() {
+                                let _ =
+                                    renamer_platform::shell::open_folder_and_select(&path_str);
+                                ui.close();
+                            }
+                            if ui.button("⌨ 在终端打开").clicked() {
+                                let _ = renamer_platform::shell::open_terminal(&parent_str);
+                                ui.close();
+                            }
+                            if ui.button("🗑 删除到回收站").clicked() {
+                                match renamer_platform::shell::delete_to_recycle_bin(&[
+                                    path_str.clone(),
+                                ]) {
+                                    Ok(_) => {
+                                        self.rescan();
+                                        self.recompute_preview();
+                                        self.status_error = false;
+                                        self.status_text = "已删除到回收站".into();
+                                    }
+                                    Err(e) => {
+                                        self.status_error = true;
+                                        self.status_text = format!("删除失败: {e}");
+                                    }
+                                }
+                                ui.close();
                             }
                         });
-                        // 新名（预览高亮：有变化=绿色，无变化=暗淡）
-                        row.col(|ui| {
-                            if modified {
-                                ui.label(
-                                    egui::RichText::new(&new_name)
-                                        .color(egui::Color32::from_rgb(0x4C, 0xAF, 0x50))
-                                        .strong(),
-                                );
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(&new_name)
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(format!("{} KB", entry.props.size / 1024));
-                        });
-                        row.col(|ui| {
-                            ui.label(match entry.kind() {
-                                renamer_core::model::EntryKind::File => "文件",
-                                renamer_core::model::EntryKind::Folder => "文件夹",
-                            });
-                        });
-                    } else {
-                        row.col(|_| {});
-                        row.col(|_| {});
-                        row.col(|_| {});
-                        row.col(|_| {});
-                    }
+                    });
+                    // 新名（预览高亮）
+                    row.col(|ui| {
+                        let mut label = egui::RichText::new(&new_name);
+                        if !entry_errors.is_empty() {
+                            label = label.color(egui::Color32::from_rgb(0xE5, 0x39, 0x35));
+                        } else if modified {
+                            label = label
+                                .color(egui::Color32::from_rgb(0x4C, 0xAF, 0x50))
+                                .strong();
+                        } else {
+                            label = label.color(ui.visuals().weak_text_color());
+                        }
+                        let resp = ui.label(label);
+                        if !entry_errors.is_empty() {
+                            resp.on_hover_text(entry_errors.join("\n"));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(format!("{size_kb} KB"));
+                    });
+                    row.col(|ui| {
+                        ui.label(if is_dir { "文件夹" } else { "文件" });
+                    });
                 });
             });
         });
@@ -493,7 +1082,13 @@ impl eframe::App for RenamerApp {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(&self.status_text);
+                    let text = if self.status_error {
+                        egui::RichText::new(&self.status_text)
+                            .color(egui::Color32::from_rgb(0xE5, 0x39, 0x35))
+                    } else {
+                        egui::RichText::new(&self.status_text)
+                    };
+                    ui.label(text);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(format!("共 {} 项", self.entries.len()));
                     });

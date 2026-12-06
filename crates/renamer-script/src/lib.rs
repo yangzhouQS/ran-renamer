@@ -149,3 +149,23 @@ impl ScriptEngine {
         Ok(ScriptResult { new_name })
     }
 }
+
+// =====================================================================
+// ScriptExecutor trait 实现（注入 renamer-core::engine，ADR-3）
+// =====================================================================
+
+impl renamer_core::engine::ScriptExecutor for ScriptEngine {
+    /// 执行脚本规则。
+    /// 信任语义（D5）：引擎创建时定级别，运行期不允许从沙箱升级为信任——
+    /// 规则声明 trusted 但引擎是沙箱时返回错误，拒绝执行。
+    fn run(&mut self, stem: &str, source: &str, trusted: bool) -> Result<String, String> {
+        if trusted {
+            return Err(
+                "该规则要求信任模式（完整标准库），请先在设置中启用信任模式".into(),
+            );
+        }
+        self.execute(source, stem, stem, 0)
+            .map(|r| r.new_name)
+            .map_err(|e| e.to_string())
+    }
+}

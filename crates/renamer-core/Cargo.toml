@@ -9,6 +9,7 @@ fancy-regex = { workspace = true }
 camino = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+chrono = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"

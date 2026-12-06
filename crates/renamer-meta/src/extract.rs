@@ -10,7 +10,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub fn extract(path: &Path, is_dir: bool, requested: &[MetaCategory]) -> MetaValues {
+pub fn extract(path: &Path, _is_dir: bool, requested: &[MetaCategory]) -> MetaValues {
     let mut values = MetaValues::new();
     for cat in requested {
         match cat {

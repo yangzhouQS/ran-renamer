@@ -1,5 +1,17 @@
-/* renamer-cli — CLI 子命令实现（端到端） */
+/* renamer-cli — CLI 子命令实现（引擎管线端到端）
+ *
+ * 用法:
+ *   renamer preview <dir> [--preset f.ron] [--recursive]   预览重命名
+ *   renamer rename <dir> [--preset f.ron] [--recursive]    执行重命名（写撤销日志）
+ *   renamer undo                                           撤销最近一次
+ *   renamer /list <dir>                                    列出文件
+ *   renamer --version
+ */
 
+use renamer_core::engine::{EngineContext, PreviewEntry, ScriptExecutor};
+use renamer_core::meta::{MetaCategory, MetaTag, MetaValue, MetaValues};
+use renamer_core::model::{FileEntry, RuleNode, Severity};
+use renamer_script::ScriptEngine;
 use std::path::Path;
 
 pub fn run(args: &[String]) -> i32 {
@@ -13,14 +25,19 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "/list" => cli_list(args.get(2).map(|s| s.as_str()).unwrap_or(".")),
-        "preview" => cli_preview(
-            args.get(2).map(|s| s.as_str()).unwrap_or("."),
-            args.get(3).map(|s| s.as_str()).unwrap_or(""),
-        ),
-        "rename" => cli_rename(
-            args.get(2).map(|s| s.as_str()).unwrap_or("."),
-            args.get(3).map(|s| s.as_str()).unwrap_or(""),
-        ),
+        "preview" | "rename" => {
+            let execute = args[1] == "rename";
+            let rest = &args[2..];
+            let dir = rest
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .unwrap_or(".");
+            let preset = flag_value(rest, &["--preset", "/preset"]);
+            let recursive = rest.iter().any(|a| a == "--recursive" || a == "/recursive");
+            cli_pipeline(dir, preset.as_deref(), recursive, execute)
+        }
+        "undo" => cli_undo(),
         _ => {
             eprintln!("未知命令: {}", args[1]);
             print_usage();
@@ -31,9 +48,195 @@ pub fn run(args: &[String]) -> i32 {
 
 fn print_usage() {
     println!("用法:");
-    println!("  renamer preview <dir> [ext]  预览重命名");
-    println!("  renamer rename <dir> [ext]   执行重命名");
-    println!("  renamer /list <dir>          列出文件");
+    println!("  renamer preview <dir> [--preset f.ron] [--recursive]  预览重命名");
+    println!("  renamer rename <dir> [--preset f.ron] [--recursive]   执行重命名");
+    println!("  renamer undo                                          撤销最近一次");
+    println!("  renamer /list <dir>                                   列出文件");
+}
+
+fn flag_value(args: &[String], flags: &[&str]) -> Option<String> {
+    for (i, a) in args.iter().enumerate() {
+        if flags.contains(&a.as_str()) {
+            return args.get(i + 1).cloned();
+        }
+    }
+    None
+}
+
+const META_CATEGORIES: &[MetaCategory] = &[
+    MetaCategory::File,
+    MetaCategory::Date,
+    MetaCategory::Image,
+    MetaCategory::Exif,
+    MetaCategory::Audio,
+    MetaCategory::VersionInfo,
+];
+
+fn meta_fn(e: &FileEntry) -> MetaValues {
+    let mut v =
+        renamer_meta::extract::extract(e.path.as_std_path(), e.is_dir, META_CATEGORIES);
+    // 版本信息（cli 需要时走 platform）
+    if META_CATEGORIES.contains(&MetaCategory::VersionInfo)
+        && !e.is_dir
+        && e.path
+            .extension()
+            .map(|x| ["exe", "dll"].contains(&x.to_lowercase().as_str()))
+            .unwrap_or(false)
+    {
+        if let Some(info) = renamer_platform::shell::get_version_info(e.path.as_str()) {
+            for (name, val) in [
+                ("FileVersion", info.file_version),
+                ("ProductVersion", info.product_version),
+                ("ProductName", info.product_name),
+            ] {
+                if !val.is_empty() {
+                    v.push((
+                        MetaTag { category: MetaCategory::VersionInfo, name: name.into() },
+                        MetaValue::Text(val),
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+fn scan_dir(dir: &str, recursive: bool) -> (Vec<FileEntry>, u64) {
+    let filters = renamer_services::scan::ScanFilters {
+        include: vec!["*".into()],
+        exclude: vec![],
+        recursive,
+        include_folders: true,
+        include_hidden: false,
+        include_system: false,
+        include_root: false,
+    };
+    let result = renamer_services::scan::scan_directory(
+        &camino::Utf8PathBuf::from(dir),
+        &filters,
+        1,
+    );
+    (result.entries, result.next_id)
+}
+
+fn cli_pipeline(dir: &str, preset: Option<&str>, recursive: bool, execute: bool) -> i32 {
+    // 1. 规则
+    let rules: Vec<RuleNode> = match preset {
+        Some(p) => match renamer_services::preset::load_preset(Path::new(p)) {
+            Ok(pf) => pf
+                .rules
+                .into_iter()
+                .map(|e| RuleNode {
+                    rule: e.rule,
+                    enabled: e.enabled,
+                    comment: e.comment,
+                    scope: e.scope,
+                })
+                .collect(),
+            Err(e) => {
+                eprintln!("预设加载失败: {e}");
+                return 1;
+            }
+        },
+        None => Vec::new(),
+    };
+    if rules.is_empty() && execute {
+        eprintln!("未加载任何规则（--preset <file.ron>），无操作");
+        return 1;
+    }
+
+    // 2. 扫描
+    let (entries, _next_id) = scan_dir(dir, recursive);
+    if entries.is_empty() {
+        println!("目录为空: {dir}");
+        return 0;
+    }
+
+    // 3. 预览（含元标签与脚本）
+    let mut engine = ScriptEngine::new(false);
+    let mut ctx = EngineContext {
+        meta: Some(&meta_fn),
+        script: Some(&mut engine as &mut dyn ScriptExecutor),
+        clipboard_lines: Vec::new(),
+    };
+    let (mut previews, mut diags) =
+        renamer_core::engine::preview_entries(&entries, &rules, &mut ctx);
+    diags.extend(renamer_core::engine::validate_previews(&previews));
+
+    let changed_n = previews.iter().filter(|p| p.changed).count();
+    println!("{} {}（{} 条规则，{} 项变化）:",
+        if execute { "执行" } else { "预览" }, dir, rules.len(), changed_n);
+    for p in &previews {
+        if !p.changed { continue; }
+        let old = p
+            .old_path
+            .file_name()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let new = p.final_path.file_name().map(|n| n.to_string()).unwrap_or_default();
+        println!("  {old}  ->  {new}");
+    }
+    for d in &diags {
+        let tag = if d.severity == Severity::Error { "错误" } else { "警告" };
+        println!("  [{tag}] {}", d.message);
+    }
+
+    if !execute {
+        println!("（预览 {} 项，无操作）", changed_n);
+        return if diags.iter().any(|d| d.severity == Severity::Error) { 1 } else { 0 };
+    }
+
+    // 4. 执行前校验
+    if diags.iter().any(|d| d.severity == Severity::Error) {
+        eprintln!("存在阻断错误，已取消执行");
+        return 1;
+    }
+
+    // 5. 修冲突 → 计划 → 执行 → 撤销日志
+    renamer_core::engine::fix_conflicts(&mut previews);
+    let plan = renamer_core::engine::build_rename_plan(&previews);
+    let (ok, fail, log) = renamer_core::engine::execute_plan(&plan);
+    let log_path = renamer_services::undo::undo_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent.as_std_path());
+    }
+    match renamer_services::undo::save_undo_log(log_path.as_std_path(), &log) {
+        Ok(_) => println!("完成: 成功 {ok}，失败 {fail}（撤销日志: {}）", log_path),
+        Err(e) => println!("完成: 成功 {ok}，失败 {fail}（撤销日志保存失败: {e}）"),
+    }
+    if fail > 0 { 1 } else { 0 }
+}
+
+fn cli_undo() -> i32 {
+    let dir = renamer_services::undo::undo_dir();
+    let mut latest: Option<std::path::PathBuf> = None;
+    if let Ok(rd) = std::fs::read_dir(dir.as_std_path()) {
+        for entry in rd.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.extension().map(|e| e == "ron").unwrap_or(false) {
+                latest = Some(p); // 目录名是时间戳，顺序即时间序
+            }
+        }
+    }
+    // 取文件名（时间戳）最大的
+    let mut names: Vec<_> = latest.into_iter().collect();
+    names.sort();
+    let Some(path) = names.pop() else {
+        eprintln!("没有找到撤销日志");
+        return 1;
+    };
+    match renamer_services::undo::load_undo_log(&path) {
+        Ok(mut log) => {
+            let (restored, failed) = renamer_core::engine::undo_log(&mut log);
+            let _ = renamer_services::undo::save_undo_log(&path, &log);
+            println!("撤销: 恢复 {restored}，失败 {failed}（{}）", path.display());
+            if failed > 0 { 1 } else { 0 }
+        }
+        Err(e) => {
+            eprintln!("读取撤销日志失败: {e}");
+            1
+        }
+    }
 }
 
 struct FileItem {
@@ -42,7 +245,7 @@ struct FileItem {
     is_dir: bool,
 }
 
-fn list_files(dir: &str, ext: &str) -> Vec<FileItem> {
+fn list_files(dir: &str) -> Vec<FileItem> {
     let mut result = Vec::new();
     let rd = match std::fs::read_dir(dir) {
         Ok(r) => r,
@@ -54,36 +257,13 @@ fn list_files(dir: &str, ext: &str) -> Vec<FileItem> {
         let name = item.file_name().to_string_lossy().into_owned();
         let is_dir = item.path().is_dir();
         let size = if is_dir { 0 } else { item.metadata().map(|m| m.len()).unwrap_or(0) };
-        if !ext.is_empty() && !ext.eq_ignore_ascii_case(&ext_from(&name)) {
-            continue;
-        }
         result.push(FileItem { name, size, is_dir });
     }
     result
 }
 
-fn ext_from(name: &str) -> String {
-    name.rsplit_once('.')
-        .map(|(_, e)| format!(".{e}"))
-        .unwrap_or_default()
-}
-
-fn clean(stem: &str) -> String {
-    let ads = [
-        "[防断更威khxy798]",
-        "[天下无鱼][shikey.com]",
-        "【海量资源：666java.com】",
-        "[+www.52download.cn]",
-    ];
-    let mut s = stem.to_string();
-    for ad in &ads {
-        s = s.replace(ad, "");
-    }
-    s.trim().to_string()
-}
-
 fn cli_list(path: &str) -> i32 {
-    let entries = list_files(path, "");
+    let entries = list_files(path);
     println!("{:<60} {:>10}  {}", "PATH", "SIZE", "TYPE");
     for e in &entries {
         println!(
@@ -95,54 +275,4 @@ fn cli_list(path: &str) -> i32 {
     }
     println!("共 {} 项", entries.len());
     0
-}
-
-fn cli_preview(dir: &str, ext: &str) -> i32 {
-    println!("预览 {dir}（筛选: {ext}）:");
-    let files = list_files(dir, ext);
-    if files.is_empty() {
-        println!("  (空)");
-        return 0;
-    }
-    for f in &files {
-        let ext = ext_from(&f.name);
-        let stem = f.name.strip_suffix(&ext).unwrap_or(&f.name);
-        let new_stem = clean(stem);
-        let new_name = format!("{new_stem}{ext}");
-        if new_name != f.name {
-            println!("  {}  ->  {}", f.name, new_name);
-        } else {
-            println!("  {}  (无变化)", f.name);
-        }
-    }
-    println!("（共 {} 项）", files.len());
-    0
-}
-
-fn cli_rename(dir: &str, ext: &str) -> i32 {
-    let files = list_files(dir, ext);
-    let mut ok = 0;
-    let mut fail = 0;
-    for f in &files {
-        let ext = ext_from(&f.name);
-        let stem = f.name.strip_suffix(&ext).unwrap_or(&f.name);
-        let new_stem = clean(stem);
-        let new_name = format!("{new_stem}{ext}");
-        if new_name != f.name {
-            let old_path = Path::new(dir).join(&f.name);
-            let new_path = Path::new(dir).join(&new_name);
-            match std::fs::rename(&old_path, &new_path) {
-                Ok(_) => {
-                    ok += 1;
-                    println!("  {} -> {}", f.name, new_name);
-                }
-                Err(e) => {
-                    fail += 1;
-                    eprintln!("  FAIL {}: {e}", f.name);
-                }
-            }
-        }
-    }
-    println!("完成: 成功 {ok}，失败 {fail}");
-    if fail > 0 { 1 } else { 0 }
 }

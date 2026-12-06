@@ -3433,6 +3433,7 @@ dependencies = [
  "anyhow",
  "camino",
  "renamer-core",
+ "renamer-meta",
  "renamer-platform",
  "renamer-script",
  "renamer-services",
@@ -3443,6 +3444,7 @@ name = "renamer-core"
 version = "7.0.0"
 dependencies = [
  "camino",
+ "chrono",
  "fancy-regex",
  "proptest",
  "serde",

@@ -12,6 +12,7 @@ path = "src/main.rs"
 renamer-core.workspace = true
 renamer-services.workspace = true
 renamer-platform.workspace = true
+renamer-meta.workspace = true
 renamer-script.workspace = true
 camino.workspace = true
 anyhow.workspace = true

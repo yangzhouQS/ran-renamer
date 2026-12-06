@@ -901,8 +901,77 @@ pub struct ReformatDateRule {
 }
 
 pub fn apply_reformat_date(stem: &str, find_formats: &[String], to_format: &str) -> String {
-    let _ = (find_formats, to_format);
-    stem.to_string() // 委托给 chrono 的日期解析
+    // 在 stem 中定位日期子串并重排：紧凑数字串手动切片（chrono 的 %Y 贪婪），
+    // 带分隔符的交给 chrono
+    let formats: Vec<String> = if find_formats.is_empty() {
+        ["%Y-%m-%d", "%Y_%m_%d", "%Y.%m.%d", "%Y/%m/%d %H%M%S"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        find_formats.to_vec()
+    };
+    let try_parse = |s: &str| -> Option<chrono::NaiveDateTime> {
+        // 紧凑数字串手动切片：chrono 的 %Y 贪婪吞掉全部数字，"%Y%m%d" 解析不了 "20250102"
+        if s.len() == 8 && s.chars().all(|c| c.is_ascii_digit()) {
+            let y: i32 = s[0..4].parse().ok()?;
+            let m: u32 = s[4..6].parse().ok()?;
+            let d: u32 = s[6..8].parse().ok()?;
+            return chrono::NaiveDate::from_ymd_opt(y, m, d)?.and_hms_opt(0, 0, 0);
+        }
+        if s.len() == 14 && s.chars().all(|c| c.is_ascii_digit()) {
+            let y: i32 = s[0..4].parse().ok()?;
+            let mo: u32 = s[4..6].parse().ok()?;
+            let da: u32 = s[6..8].parse().ok()?;
+            let h: u32 = s[8..10].parse().ok()?;
+            let mi: u32 = s[10..12].parse().ok()?;
+            let se: u32 = s[12..14].parse().ok()?;
+            return chrono::NaiveDate::from_ymd_opt(y, mo, da)?.and_hms_opt(h, mi, se);
+        }
+        for f in &formats {
+            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, f) {
+                return Some(dt);
+            }
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(s, f) {
+                return d.and_hms_opt(0, 0, 0);
+            }
+        }
+        None
+    };
+    // 整串
+    if let Some(dt) = try_parse(stem) {
+        return dt.format(to_format).to_string();
+    }
+    // 滑窗找最长全数字段（4..=14 位）
+    let chars: Vec<char> = stem.chars().collect();
+    let mut best: Option<(usize, usize, chrono::NaiveDateTime)> = None;
+    for start in 0..chars.len() {
+        for len in (4..=14).rev() {
+            if start + len > chars.len() {
+                continue;
+            }
+            let seg: String = chars[start..start + len].iter().collect();
+            if !seg.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if let Some(dt) = try_parse(&seg) {
+                let better = best
+                    .map(|(s2, l2, _)| len > l2 || (len == l2 && start < s2))
+                    .unwrap_or(true);
+                if better {
+                    best = Some((start, len, dt));
+                }
+            }
+        }
+    }
+    match best {
+        Some((start, len, dt)) => {
+            let head: String = chars[..start].iter().collect();
+            let tail: String = chars[start + len..].iter().collect();
+            format!("{head}{}{tail}", dt.format(to_format))
+        }
+        None => stem.to_string(),
+    }
 }
 
 // =====================================================================
