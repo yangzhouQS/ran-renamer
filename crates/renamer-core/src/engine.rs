@@ -172,3 +172,179 @@ pub fn validate_name(name: &str) -> Vec<(DiagnosticKind, String)> {
 fn stem_no_ext(s: &str) -> &str {
     s.rsplit_once('.').map(|(a, _)| a).unwrap_or(s)
 }
+
+// =====================================================================
+// 完整管线
+// =====================================================================
+
+/// 单个条目的预览结果
+#[derive(Debug, Clone)]
+pub struct PreviewEntry {
+    pub id: EntryId,
+    pub old_path: Utf8PathBuf,
+    pub new_stem: String,
+    pub final_path: Utf8PathBuf,
+    pub exec_from: Utf8PathBuf,
+    pub exec_to: Utf8PathBuf,
+    pub is_dir: bool,
+    pub changed: bool,
+}
+
+/// 应用规则栈到所有条目，生成预览结果（两阶段，ADR-8）
+pub fn preview_entries(
+    entries: &[FileEntry],
+    rules: &[RuleNode],
+) -> Vec<PreviewEntry> {
+    // 阶段一：独立变换 stem
+    let stems: Vec<(EntryId, String)> = entries
+        .iter()
+        .map(|e| {
+            let mut stem = e.stem();
+            for node in rules {
+                if !node.enabled { continue; }
+                if !node.scope.includes(&e.kind()) { continue; }
+                stem = apply_one_rule(&stem, &node.rule);
+            }
+            (e.id, stem)
+        })
+        .collect();
+
+    // 构建文件夹改写表（按深度升序，父先于子）
+    let mut dir_rewrites: DirRewrites = HashMap::new();
+    {
+        let mut dirs: Vec<(usize, &FileEntry)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_dir)
+            .collect();
+        dirs.sort_by_key(|(_, e)| e.depth);
+        for (_, e) in dirs {
+            let new_stem = stems.iter()
+                .find(|(id, _)| *id == e.id)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_else(|| e.stem());
+            let final_path = assemble_final(&e.path, &new_stem, true, &dir_rewrites);
+            dir_rewrites.insert(e.path.clone(), final_path);
+        }
+    }
+
+    // 阶段二：组装最终路径
+    let mut results = Vec::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        let new_stem = stems.iter()
+            .find(|(id, _)| *id == e.id)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| e.stem());
+        let final_path = assemble_final(&e.path, &new_stem, e.is_dir, &dir_rewrites);
+        let exec_target = make_exec_target(&e.path, &new_stem, e.is_dir);
+        let old_name = e.file_name();
+        let new_name = final_path
+            .file_name()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        results.push(PreviewEntry {
+            id: e.id,
+            old_path: e.path.clone(),
+            new_stem,
+            final_path: final_path.clone(),
+            exec_from: e.path.clone(),
+            exec_to: exec_target,
+            is_dir: e.is_dir,
+            changed: old_name != new_name,
+        });
+    }
+    results
+}
+
+/// 校验预览结果（冲突、非法字符、保留名、长度）
+pub fn validate_previews(previews: &[PreviewEntry]) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+
+    // 重复检测（大小写不敏感）
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in previews {
+        let lower = p.final_path.to_string().to_lowercase();
+        if !seen.insert(lower) {
+            diags.push(Diagnostic {
+                id: Some(p.id),
+                severity: Severity::Error,
+                kind: DiagnosticKind::DuplicateInPlan,
+                message: format!("重复: {}", p.final_path),
+            });
+        }
+    }
+
+    // 名称合法性
+    for p in previews {
+        let name = p.final_path.file_name().map(|n| n.to_string()).unwrap_or_default();
+        for (kind, msg) in validate_name(&name) {
+            diags.push(Diagnostic {
+                id: Some(p.id),
+                severity: Severity::Error,
+                kind,
+                message: msg,
+            });
+        }
+    }
+
+    diags
+}
+
+/// 修正冲突：追加序号
+pub fn fix_conflicts(previews: &mut [PreviewEntry]) {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for p in previews.iter_mut() {
+        let lower = p.final_path.to_string().to_lowercase();
+        match seen.get_mut(&lower) {
+            Some(count) => {
+                *count += 1;
+                let name = p.final_path.file_name().map(|n| n.to_string()).unwrap_or_default();
+                let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+                let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                let parent = p.final_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                let new_name = format!("{stem} ({count}).{ext}");
+                p.final_path = parent.join(&new_name);
+            }
+            None => {
+                seen.insert(lower, 0);
+            }
+        }
+    }
+}
+
+/// 构建重命名计划
+pub fn build_rename_plan(previews: &[PreviewEntry]) -> RenamePlan {
+    let operations: Vec<Operation> = previews
+        .iter()
+        .filter(|p| p.changed)
+        .map(|p| Operation::Rename {
+            id: p.id,
+            from: p.exec_from.clone(),
+            to: p.exec_to.clone(),
+        })
+        .collect();
+    RenamePlan {
+        operations,
+        diagnostics: Vec::new(),
+        has_blocking: false,
+        unlisted_affected: 0,
+    }
+}
+
+/// 执行重命名计划
+pub fn execute_plan(plan: &RenamePlan) -> (usize, usize) {
+    let mut ok = 0;
+    let mut fail = 0;
+    for op in &plan.operations {
+        if let Operation::Rename { id: _, from, to } = op {
+            match std::fs::rename(from.as_std_path(), to.as_std_path()) {
+                Ok(_) => ok += 1,
+                Err(e) => {
+                    fail += 1;
+                    eprintln!("rename failed: {} -> {}: {e}", from, to);
+                }
+            }
+        }
+    }
+    (ok, fail)
+}
