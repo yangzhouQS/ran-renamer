@@ -1,6 +1,10 @@
-/* extract.rs — 元标签提取实现 */
+/* extract.rs — 元标签提取实现
+ *
+ * 支持：Date / File / Hash / Image / Exif / Audio
+ */
 
 use md5::Md5;
+use lofty::prelude::*;
 use renamer_core::meta::{MetaCategory, MetaTag, MetaValue, MetaValues};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -15,6 +19,7 @@ pub fn extract(path: &Path, is_dir: bool, requested: &[MetaCategory]) -> MetaVal
             MetaCategory::Hash => extract_hash(path, &mut values),
             MetaCategory::Image => extract_image(path, &mut values),
             MetaCategory::Exif => extract_exif(path, &mut values),
+            MetaCategory::Audio => extract_audio(path, &mut values),
             _ => {}
         }
     }
@@ -112,6 +117,37 @@ fn extract_exif(path: &Path, values: &mut MetaValues) {
                     values.push((
                         MetaTag { category: MetaCategory::Exif, name: field_name.into() },
                         MetaValue::Text(tag.display_value().to_string()),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn extract_audio(path: &Path, values: &mut MetaValues) {
+    if let Ok(tagged) = lofty::read_from_path(path) {
+        // 提取属性
+        let props = tagged.properties();
+        values.push((
+            MetaTag { category: MetaCategory::Audio, name: "DurationSecs".into() },
+            MetaValue::Number(props.duration().as_secs_f64()),
+        ));
+
+        // 提取标签
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            use lofty::tag::Accessor;
+            for (key, name) in [
+                (&lofty::tag::ItemKey::TrackTitle, "Title"),
+                (&lofty::tag::ItemKey::TrackArtist, "Artist"),
+                (&lofty::tag::ItemKey::AlbumTitle, "Album"),
+                (&lofty::tag::ItemKey::Year, "Year"),
+                (&lofty::tag::ItemKey::Genre, "Genre"),
+                (&lofty::tag::ItemKey::TrackNumber, "TrackNo"),
+            ] {
+                if let Some(v) = tag.get_string(*key) {
+                    values.push((
+                        MetaTag { category: MetaCategory::Audio, name: name.into() },
+                        MetaValue::Text(v.to_string()),
                     ));
                 }
             }
