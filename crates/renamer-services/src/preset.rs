@@ -1,6 +1,6 @@
 /* preset.rs — 预设读写（RON 格式） */
 
-use renamer_core::model::{ApplyTo, RuleNode};
+use renamer_core::model::ApplyTo;
 use renamer_core::rules::Rule;
 use std::path::Path;
 

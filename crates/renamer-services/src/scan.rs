@@ -1,8 +1,7 @@
 /* scan.rs — 文件枚举、筛选、构建目录树 */
 
 use camino::Utf8PathBuf;
-use renamer_core::model::{EntryId, EntryKind, FileEntry, FileProps};
-use std::time::SystemTime;
+use renamer_core::model::{EntryId, FileEntry, FileProps};
 
 /// 筛选器配置
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -120,11 +119,27 @@ pub fn scan_directory(
     filters: &ScanFilters,
     next_id: EntryId,
 ) -> ScanResult {
+    scan_directory_counted(root, filters, next_id, &std::sync::atomic::AtomicUsize::new(0))
+}
+
+/// 带进度计数的扫描（counter = 已处理条目数，供后台线程 UI 进度用）
+pub fn scan_directory_counted(
+    root: &Utf8PathBuf,
+    filters: &ScanFilters,
+    next_id: EntryId,
+    counter: &std::sync::atomic::AtomicUsize,
+) -> ScanResult {
     let mut entries: Vec<FileEntry> = Vec::new();
     let mut id_counter = next_id;
     let mut unlisted = 0usize;
 
-    fn walk_dir(dir: &Utf8PathBuf, filters: &ScanFilters, entries: &mut Vec<FileEntry>, id: &mut EntryId) {
+    fn walk_dir(
+        dir: &Utf8PathBuf,
+        filters: &ScanFilters,
+        entries: &mut Vec<FileEntry>,
+        id: &mut EntryId,
+        counter: &std::sync::atomic::AtomicUsize,
+    ) {
         let read = std::fs::read_dir(dir.as_std_path());
         let read = match read {
             Ok(r) => r,
@@ -135,6 +150,7 @@ pub fn scan_directory(
         items.sort_by_key(|e| e.file_name());
 
         for item in items {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let name = item.file_name().to_string_lossy().into_owned();
             let full_path = item.path();
 
@@ -177,7 +193,7 @@ pub fn scan_directory(
                 // 递归
                 if filters.recursive {
                     let sub = Utf8PathBuf::from_path_buf(full_path.clone()).unwrap_or_default();
-                    walk_dir(&sub, filters, entries, id);
+                    walk_dir(&sub, filters, entries, id, counter);
                 }
             } else {
                 // 文件
@@ -205,7 +221,7 @@ pub fn scan_directory(
     }
 
     let root_entry = Utf8PathBuf::from(root.as_str());
-    walk_dir(&root_entry, filters, &mut entries, &mut id_counter);
+    walk_dir(&root_entry, filters, &mut entries, &mut id_counter, &counter);
 
     // 根目录自身
     if filters.include_root {

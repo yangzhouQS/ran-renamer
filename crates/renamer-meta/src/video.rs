@@ -53,11 +53,6 @@ fn find_avih(data: &[u8]) -> Option<&[u8]> {
 }
 
 fn extract_mp4(data: &[u8], values: &mut MetaValues) {
-    let mut timescale: Option<u64> = None;
-    let mut duration: Option<u64> = None;
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-
     // 容器 box 递归下钻（moov/trak/mdia/minf/stbl），叶子解析 mvhd/tkhd
     fn scan(
         data: &[u8],

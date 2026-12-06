@@ -60,13 +60,38 @@ pub struct InsertRule {
     pub right_to_left: bool,
 }
 
+/// 字符位置安全切割：pos 为**字符索引**（非字节），越界收敛到边界。
+/// 避免多字节字符（中文文件名）上按字节切片导致 panic。
+pub(crate) fn split_at_char(stem: &str, pos: usize) -> (&str, &str) {
+    let mut idx = 0usize;
+    for (b, _) in stem.char_indices() {
+        if idx == pos {
+            return stem.split_at(b);
+        }
+        idx += 1;
+    }
+    (stem, "")
+}
+
+/// 字符索引转字节偏移（越界返回 stem.len()）
+pub(crate) fn char_to_byte(stem: &str, pos: usize) -> usize {
+    let mut idx = 0usize;
+    for (b, _) in stem.char_indices() {
+        if idx == pos {
+            return b;
+        }
+        idx += 1;
+    }
+    stem.len()
+}
+
 pub fn apply_insert(stem: &str, r: &InsertRule) -> String {
     match &r.position {
         InsertPosition::Prefix => format!("{}{stem}", r.text),
         InsertPosition::Suffix => format!("{stem}{}", r.text),
         InsertPosition::At(pos) => {
-            let pos = *pos;
-            format!("{}{}{}", &stem[..pos], r.text, &stem[pos..])
+            let (a, b) = split_at_char(stem, *pos);
+            format!("{a}{}{b}", r.text)
         }
         InsertPosition::After(anchor) => insert_around(stem, anchor, &r.text, true),
         InsertPosition::Before(anchor) => insert_around(stem, anchor, &r.text, false),
@@ -117,21 +142,30 @@ pub struct DeleteRule {
 pub fn apply_delete(stem: &str, r: &DeleteRule) -> String {
     use DeleteEnd as DE;
     use DeleteStart as DS;
-    let total = stem.len();
+    let char_total = stem.chars().count();
+    // 统一按字符索引计算（多字节安全），再转字节偏移
+    let pos_of = |i: usize| char_to_byte(stem, i.min(char_total));
     let (start, end) = match (&r.start, &r.end) {
-        (DS::At(s), DE::ToEnd) => (*s, total),
-        (DS::At(s), DE::At(n)) => (*s, s.saturating_add(*n).min(total)),
-        (DS::At(s), DE::Count(c)) => (*s, s.saturating_add(*c).min(total)),
+        (DS::At(s), DE::ToEnd) => (pos_of(*s), stem.len()),
+        (DS::At(s), DE::At(n)) => (pos_of(*s), pos_of(s.saturating_add(*n))),
+        (DS::At(s), DE::Count(c)) => (pos_of(*s), pos_of(s.saturating_add(*c))),
         (DS::AtDelimiter(d), DE::ToEnd) => match stem.find(d.as_str()) {
-            Some(i) => (i, total),
+            Some(i) => (i, stem.len()),
             None => (0, 0),
         },
         (DS::AtDelimiter(d), DE::At(n)) => match stem.find(d.as_str()) {
-            Some(i) => (i, i.saturating_add(*n).min(total)),
+            // 分隔符找到的字节位置本身安全；n 按字符数换算
+            Some(i) => {
+                let bi = char_to_byte(stem, (stem[..i].chars().count()).saturating_add(*n));
+                (i, bi)
+            }
             None => (0, 0),
         },
         (DS::AtDelimiter(d), DE::Count(c)) => match stem.find(d.as_str()) {
-            Some(i) => (i, i.saturating_add(*c).min(total)),
+            Some(i) => {
+                let bi = char_to_byte(stem, (stem[..i].chars().count()).saturating_add(*c));
+                (i, bi)
+            }
             None => (0, 0),
         },
         _ => (0, 0), // fallback for any uncovered combination
@@ -139,7 +173,7 @@ pub fn apply_delete(stem: &str, r: &DeleteRule) -> String {
     if start >= end {
         return stem.to_string();
     }
-    format!("{}{}", &stem[..start], &stem[end.min(total)..])
+    format!("{}{}", &stem[..start], &stem[end.min(stem.len())..])
 }
 
 // =====================================================================
@@ -740,8 +774,13 @@ fn to_custom_base(mut n: i64, chars: &str) -> String {
 
 pub fn apply_serialize(stem: &str, counter: i64, r: &SerializeRule) -> String {
     let num = number_to_system(counter, &r.number_system);
+    // 补零：format 的 {:0width$} 对 String 是空格右对齐（"5 "），必须手动补 '0'
     let num = if let Some(pad) = r.pad_to {
-        format!("{:0width$}", num, width = pad)
+        if num.len() < pad {
+            format!("{}{num}", "0".repeat(pad - num.len()))
+        } else {
+            num
+        }
     } else {
         num
     };
@@ -749,8 +788,8 @@ pub fn apply_serialize(stem: &str, counter: i64, r: &SerializeRule) -> String {
         SerializePosition::Prefix => format!("{num}{stem}"),
         SerializePosition::Suffix => format!("{stem}{num}"),
         SerializePosition::At(pos) => {
-            let pos = *pos;
-            format!("{}{}{}", &stem[..pos], num, &stem[pos..])
+            let (a, b) = split_at_char(stem, *pos);
+            format!("{a}{num}{b}")
         }
         SerializePosition::ReplaceName => num,
     }
@@ -795,8 +834,8 @@ pub fn apply_randomize(stem: &str, r: &RandomizeRule, rng: &mut dyn FnMut(usize)
         SerializePosition::Prefix => format!("{seq}{stem}"),
         SerializePosition::Suffix => format!("{stem}{seq}"),
         SerializePosition::At(pos) => {
-            let pos = *pos;
-            format!("{}{}{}", &stem[..pos], seq, &stem[pos..])
+            let (a, b) = split_at_char(stem, *pos);
+            format!("{a}{seq}{b}")
         }
         SerializePosition::ReplaceName => seq,
     }
@@ -995,8 +1034,8 @@ pub fn apply_user_input(stem: &str, new_name: &str, position: &SerializePosition
         SerializePosition::Prefix => format!("{new_name}{stem}"),
         SerializePosition::Suffix => format!("{stem}{new_name}"),
         SerializePosition::At(pos) => {
-            let pos = *pos;
-            format!("{}{}{}", &stem[..pos], new_name, &stem[pos..])
+            let (a, b) = split_at_char(stem, *pos);
+            format!("{a}{new_name}{b}")
         }
         SerializePosition::ReplaceName => new_name.to_string(),
     }

@@ -81,8 +81,9 @@ fn insert_by_position(stem: &str, text: &str, pos: &SerializePosition) -> String
         SerializePosition::Prefix => format!("{text}{stem}"),
         SerializePosition::Suffix => format!("{stem}{text}"),
         SerializePosition::At(p) => {
-            let p = (*p).min(stem.len());
-            format!("{}{}{}", &stem[..p], text, &stem[p..])
+            // 字符索引安全切割（多字节字符不 panic）
+            let (a, b) = crate::rules::split_at_char(stem, *p);
+            format!("{a}{text}{b}")
         }
         SerializePosition::ReplaceName => text.to_string(),
     }
@@ -322,8 +323,8 @@ pub fn preview_entries(
 ) -> (Vec<PreviewEntry>, Vec<Diagnostic>) {
     let mut diags: Vec<Diagnostic> = Vec::new();
 
-    // 有状态规则计数器：规则索引 → 状态
-    let mut ser_counters: HashMap<usize, (i64, u32)> = HashMap::new();
+    // 有状态规则计数器：规则索引 → (当前值, 本值已用次数, 自重置起条目数, 上个父目录)
+    let mut ser_counters: HashMap<usize, (i64, u32, usize, Option<String>)> = HashMap::new();
     let mut user_lines: Vec<String> = Vec::new();
     for (ri, node) in rules.iter().enumerate() {
         if !node.enabled { continue; }
@@ -364,12 +365,31 @@ pub fn preview_entries(
             let resolved = resolve_rule_meta(&node.rule, &values);
             match resolved {
                 Rule::Serialize(r) => {
-                    let entry = ser_counters.entry(ri).or_insert((r.start, 0));
+                    // 状态：(当前值, 本值已用次数, 自上次重置起已输出条数, 上一个条目的父目录)
+                    let entry = ser_counters
+                        .entry(ri)
+                        .or_insert((r.start, 0, 0usize, None));
+                    // reset_on_folder_change：父目录变化时重置到起始值
+                    if r.reset_on_folder_change {
+                        let cur_parent = e.path.parent().map(|p| p.to_string());
+                        if entry.3.is_some() && entry.3 != cur_parent {
+                            *entry = (r.start, 0, 0, cur_parent);
+                        } else if entry.3.is_none() {
+                            entry.3 = cur_parent;
+                        }
+                    }
                     let n = entry.0;
                     entry.1 += 1;
                     if entry.1 >= r.repeat.max(1) {
                         entry.0 += r.step;
                         entry.1 = 0;
+                    }
+                    // 取值输出后检查 reset_every（先输出第 n 个，再重置）
+                    if let Some(n_every) = r.reset_every.filter(|n| *n > 0) {
+                        entry.2 += 1;
+                        if entry.2 >= n_every as usize {
+                            *entry = (r.start, 0, 0, entry.3.clone());
+                        }
                     }
                     let text = rules::number_to_system(n, &r.number_system);
                     let text = match r.pad_to {
@@ -621,13 +641,52 @@ pub fn undo_log(log: &mut UndoLog) -> (usize, usize) {
 // 便捷封装：给 GUI/CLI 的单入口
 // =====================================================================
 
-/// 预览 → 校验 → 修冲突。返回（预览, 诊断[脚本+校验]）。
+/// 规则静态校验：正则编译失败等用户可修正的错误 → 诊断（Warning 级）
+pub fn validate_rules(rules: &[RuleNode]) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for (i, node) in rules.iter().enumerate() {
+        if !node.enabled {
+            continue;
+        }
+        if let Rule::Regex(r) = &node.rule {
+            match fancy_regex::RegexBuilder::new(&r.pattern)
+                .case_insensitive(!r.case_sensitive)
+                .backtrack_limit(1_000_000)
+                .build()
+            {
+                Ok(_) => {}
+                Err(e) => diags.push(Diagnostic {
+                    id: None,
+                    severity: Severity::Error,
+                    kind: DiagnosticKind::ScriptError,
+                    message: format!("规则 {}（正则）编译失败: {e}", i + 1),
+                }),
+            }
+        }
+        if let Rule::UserInput(r) = &node.rule {
+            if let crate::rules::UserInputSource::FromFile(p) = &r.source {
+                if !p.is_empty() && !std::path::Path::new(p).exists() {
+                    diags.push(Diagnostic {
+                        id: None,
+                        severity: Severity::Warning,
+                        kind: DiagnosticKind::ScriptError,
+                        message: format!("规则 {}（用户输入）文件不存在: {p}", i + 1),
+                    });
+                }
+            }
+        }
+    }
+    diags
+}
+
+/// 便捷封装：预览 → 校验 → 修冲突。返回（预览, 诊断[规则+脚本+校验]）。
 pub fn preview_and_validate(
     entries: &[FileEntry],
     rules: &[RuleNode],
     ctx: &mut EngineContext,
 ) -> (Vec<PreviewEntry>, Vec<Diagnostic>) {
     let (mut previews, mut diags) = preview_entries(entries, rules, ctx);
+    diags.extend(validate_rules(rules));
     let mut vd = validate_previews(&previews);
     fix_conflicts(&mut previews);
     // 冲突修复后可能引入新重复（如目标已存在于磁盘）——再校验一次（只追加）

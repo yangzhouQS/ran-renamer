@@ -1,7 +1,7 @@
 /* undo.rs — 撤销日志读写 */
 
 use camino::Utf8PathBuf;
-use renamer_core::model::{StepResult, UndoLog};
+use renamer_core::model::UndoLog;
 use std::path::Path;
 
 /// 保存撤销日志

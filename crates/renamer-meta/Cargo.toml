@@ -14,3 +14,4 @@ crc32fast.workspace = true
 kamadak-exif.workspace = true
 lofty.workspace = true
 image.workspace = true
+zip.workspace = true

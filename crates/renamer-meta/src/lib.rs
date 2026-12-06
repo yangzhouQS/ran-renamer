@@ -4,5 +4,7 @@ pub mod extract;
 pub mod video;
 pub mod torrent;
 pub mod html;
+pub mod document;
+pub mod mkv;
 
 pub use extract::*;

@@ -8,7 +8,7 @@
  *   renamer --version
  */
 
-use renamer_core::engine::{EngineContext, PreviewEntry, ScriptExecutor};
+use renamer_core::engine::{EngineContext, ScriptExecutor};
 use renamer_core::meta::{MetaCategory, MetaTag, MetaValue, MetaValues};
 use renamer_core::model::{FileEntry, RuleNode, Severity};
 use renamer_script::ScriptEngine;
@@ -35,11 +35,13 @@ pub fn run(args: &[String]) -> i32 {
                 .unwrap_or(".");
             let preset = flag_value(rest, &["--preset", "/preset"]);
             let recursive = rest.iter().any(|a| a == "--recursive" || a == "/recursive");
-            cli_pipeline(dir, preset.as_deref(), recursive, execute)
+            let include = flag_value(rest, &["--include", "/include"]);
+            let exclude = flag_value(rest, &["--exclude", "/exclude"]);
+            cli_pipeline(dir, preset.as_deref(), recursive, execute, include.as_deref(), exclude.as_deref())
         }
         "undo" => cli_undo(),
         "/export" => {
-            // /export <dir> <out.csv> [--preset f.ron] [--recursive]
+            // /export <dir> <out.csv> [--preset f.ron] [--recursive] [--include/--exclude]
             let rest = &args[2..];
             let non_flag: Vec<&String> =
                 rest.iter().filter(|a| !a.starts_with('-')).collect();
@@ -47,7 +49,9 @@ pub fn run(args: &[String]) -> i32 {
             let out = non_flag.get(1).map(|s| s.as_str()).unwrap_or("renamer-list.csv");
             let preset = flag_value(rest, &["--preset", "/preset"]);
             let recursive = rest.iter().any(|a| a == "--recursive" || a == "/recursive");
-            cli_export(dir, out, preset.as_deref(), recursive)
+            let include = flag_value(rest, &["--include", "/include"]);
+            let exclude = flag_value(rest, &["--exclude", "/exclude"]);
+            cli_export(dir, out, preset.as_deref(), recursive, include.as_deref(), exclude.as_deref())
         }
         _ => {
             eprintln!("未知命令: {}", args[1]);
@@ -59,8 +63,8 @@ pub fn run(args: &[String]) -> i32 {
 
 fn print_usage() {
     println!("用法:");
-    println!("  renamer preview <dir> [--preset f.ron] [--recursive]  预览重命名");
-    println!("  renamer rename <dir> [--preset f.ron] [--recursive]   执行重命名");
+    println!("  renamer preview <dir> [--preset f.ron] [--recursive] [--include 通配] [--exclude 通配]  预览");
+    println!("  renamer rename  <dir> [--preset f.ron] [--recursive] [--include 通配] [--exclude 通配]  执行");
     println!("  renamer undo                                          撤销最近一次");
     println!("  renamer /list <dir>                                   列出文件");
     println!("  renamer /export <dir> <out.csv> [--preset f.ron]      导出列表 CSV");
@@ -114,10 +118,29 @@ fn meta_fn(e: &FileEntry) -> MetaValues {
     v
 }
 
-fn scan_dir(dir: &str, recursive: bool) -> (Vec<FileEntry>, u64) {
+fn scan_dir_filtered(
+    dir: &str,
+    recursive: bool,
+    include: Option<&str>,
+    exclude: Option<&str>,
+) -> (Vec<FileEntry>, u64) {
+    let parse = |s: Option<&str>| -> Vec<String> {
+        match s {
+            Some(x) => x
+                .split([';', ','])
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+    let include_pats = {
+        let p = parse(include);
+        if p.is_empty() { vec!["*".into()] } else { p }  // 空 include = 匹配全部
+    };
     let filters = renamer_services::scan::ScanFilters {
-        include: vec!["*".into()],
-        exclude: vec![],
+        include: include_pats,
+        exclude: parse(exclude),
         recursive,
         include_folders: true,
         include_hidden: false,
@@ -129,10 +152,23 @@ fn scan_dir(dir: &str, recursive: bool) -> (Vec<FileEntry>, u64) {
         &filters,
         1,
     );
+    if std::env::var("RENAMER_DEBUG").is_ok() {
+        eprintln!(
+            "SCAN filters.include={:?} exclude={:?} recursive={} -> {} entries",
+            filters.include, filters.exclude, filters.recursive, result.entries.len()
+        );
+    }
     (result.entries, result.next_id)
 }
 
-fn cli_pipeline(dir: &str, preset: Option<&str>, recursive: bool, execute: bool) -> i32 {
+fn cli_pipeline(
+    dir: &str,
+    preset: Option<&str>,
+    recursive: bool,
+    execute: bool,
+    include: Option<&str>,
+    exclude: Option<&str>,
+) -> i32 {
     // 1. 规则
     let rules: Vec<RuleNode> = match preset {
         Some(p) => match renamer_services::preset::load_preset(Path::new(p)) {
@@ -158,8 +194,14 @@ fn cli_pipeline(dir: &str, preset: Option<&str>, recursive: bool, execute: bool)
         return 1;
     }
 
-    // 2. 扫描
-    let (entries, _next_id) = scan_dir(dir, recursive);
+    // 2. 扫描（支持 --include/--exclude 过滤）
+    let (entries, _next_id) = scan_dir_filtered(dir, recursive, include, exclude);
+    if std::env::var("RENAMER_DEBUG").is_ok() {
+        eprintln!(
+            "DEBUG dir={dir} recursive={recursive} include={include:?} exclude={exclude:?} entries={}",
+            entries.len()
+        );
+    }
     if entries.is_empty() {
         println!("目录为空: {dir}");
         return 0;
@@ -220,7 +262,14 @@ fn cli_pipeline(dir: &str, preset: Option<&str>, recursive: bool, execute: bool)
     if fail > 0 { 1 } else { 0 }
 }
 
-fn cli_export(dir: &str, out: &str, preset: Option<&str>, recursive: bool) -> i32 {
+fn cli_export(
+    dir: &str,
+    out: &str,
+    preset: Option<&str>,
+    recursive: bool,
+    include: Option<&str>,
+    exclude: Option<&str>,
+) -> i32 {
     let rules: Vec<RuleNode> = match preset {
         Some(p) => match renamer_services::preset::load_preset(Path::new(p)) {
             Ok(pf) => pf
@@ -240,7 +289,7 @@ fn cli_export(dir: &str, out: &str, preset: Option<&str>, recursive: bool) -> i3
         },
         None => Vec::new(),
     };
-    let (entries, _) = scan_dir(dir, recursive);
+    let (entries, _) = scan_dir_filtered(dir, recursive, include, exclude);
     if entries.is_empty() {
         println!("目录为空: {dir}");
         return 0;

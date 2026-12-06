@@ -89,6 +89,14 @@ fn main() -> Result<(), eframe::Error> {
     )
 }
 
+/// 后台扫描任务句柄
+struct ScanHandle {
+    dir: String,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    thread: Option<std::thread::JoinHandle<renamer_services::scan::ScanResult>>,
+}
+
 struct RenamerApp {
     entries: Vec<FileEntry>,
     next_id: EntryId,
@@ -109,6 +117,8 @@ struct RenamerApp {
     /// 被折叠的目录路径（隐藏其后代）
     collapsed: HashSet<String>,
     window_size: [f32; 2],
+    /// 后台扫描任务（大目录不卡 UI）
+    scan_task: Option<ScanHandle>,
 }
 
 impl RenamerApp {
@@ -157,7 +167,34 @@ impl RenamerApp {
             filter_exclude: String::new(),
             collapsed: HashSet::new(),
             window_size: [1280.0, 800.0],
+            scan_task: None,
         }
+    }
+
+    /// 轮询后台扫描：完成则取结果并刷新预览
+    fn poll_scan(&mut self) {
+        let finished = self
+            .scan_task
+            .as_ref()
+            .map(|t| t.done.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false);
+        if !finished {
+            return;
+        }
+        let mut task = self.scan_task.take().expect("finished task");
+        let result = match task.thread.take().map(|th| th.join()) {
+            Some(Ok(r)) => r,
+            _ => {
+                self.status_error = true;
+                self.status_text = "扫描线程失败".into();
+                return;
+            }
+        };
+        self.next_id = result.next_id;
+        self.entries = result.entries;
+        self.status_error = false;
+        self.status_text = format!("扫描完成：共 {} 项", self.entries.len());
+        self.recompute_preview();
     }
 
     // ------------------------------------------------------------- 扫描
@@ -166,6 +203,17 @@ impl RenamerApp {
         if self.scan_dir.is_empty() {
             return;
         }
+        // 已有任务在跑：等它完成（下轮 rescan 由用户或流程再触发）
+        if self
+            .scan_task
+            .as_ref()
+            .map(|t| !t.done.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // 已完成未取走的先取走（防止堆积）
+        self.poll_scan();
         let parse_patterns = |s: &str| -> Vec<String> {
             s.split([';', ','])
                 .map(|p| p.trim().to_string())
@@ -182,12 +230,24 @@ impl RenamerApp {
             include_root: self.scan_include_root,
         };
         let dir_path = camino::Utf8PathBuf::from(&self.scan_dir);
-        let result =
-            renamer_services::scan::scan_directory(&dir_path, &filters, self.next_id);
-        self.next_id = result.next_id;
-        self.entries = result.entries;
+        let next_id = self.next_id;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (done2, count2) = (done.clone(), count.clone());
+        let dir_label = self.scan_dir.clone();
+        let thread = std::thread::spawn(move || {
+            let r = renamer_services::scan::scan_directory_counted(
+                &dir_path,
+                &filters,
+                next_id,
+                &count2,
+            );
+            done2.store(true, std::sync::atomic::Ordering::Relaxed);
+            r
+        });
         self.status_error = false;
-        self.status_text = format!("扫描完成：共 {} 项", self.entries.len());
+        self.status_text = format!("扫描中… {dir_label}");
+        self.scan_task = Some(ScanHandle { dir: dir_label, done, count, thread: Some(thread) });
     }
 
     // ------------------------------------------------------------- 元标签
@@ -212,6 +272,12 @@ impl RenamerApp {
             ("Width", MetaCategory::Image), ("Height", MetaCategory::Image),
             ("WidthAndHeight", MetaCategory::Image),
             ("DateTimeOriginal", MetaCategory::Exif), ("Model", MetaCategory::Exif), ("Make", MetaCategory::Exif),
+            ("LensModel", MetaCategory::Exif), ("Software", MetaCategory::Exif), ("Artist", MetaCategory::Exif),
+            ("ISO", MetaCategory::Exif), ("FNumber", MetaCategory::Exif), ("ExposureTime", MetaCategory::Exif),
+            ("FocalLength", MetaCategory::Exif), ("FocalLength35mm", MetaCategory::Exif),
+            ("ExposureBias", MetaCategory::Exif), ("MaxAperture", MetaCategory::Exif),
+            ("GPSLatitude", MetaCategory::Exif), ("GPSLongitude", MetaCategory::Exif),
+            ("GPSAltitude", MetaCategory::Exif),
             ("DurationSecs", MetaCategory::Audio), ("Title", MetaCategory::Audio),
             ("Artist", MetaCategory::Audio), ("Album", MetaCategory::Audio),
             ("Year", MetaCategory::Audio), ("Genre", MetaCategory::Audio), ("TrackNo", MetaCategory::Audio),
@@ -233,6 +299,11 @@ impl RenamerApp {
             ("CreationDate", MetaCategory::Torrent),
             // Html
             ("Title", MetaCategory::Html),
+            // Office 文档
+            ("Title", MetaCategory::Document), ("Author", MetaCategory::Document),
+            ("LastModifiedBy", MetaCategory::Document), ("Created", MetaCategory::Document),
+            ("Modified", MetaCategory::Document), ("Keywords", MetaCategory::Document),
+            ("Category", MetaCategory::Document),
         ];
         // 同名标签映射多类别是刻意的：<DurationSecs> 同时请求 Video/Avi，
         // extract 按扩展名分流，只有匹配的类别实际产出
@@ -265,6 +336,9 @@ impl RenamerApp {
         self.script_engine = Some(engine);
         // 名称合法性校验（不含冲突修复——修复会改变用户看到的预览）
         self.diagnostics.extend(renamer_core::engine::validate_previews(&self.previews));
+        // 规则静态校验（正则编译失败/输入文件缺失）
+        self.diagnostics
+            .extend(renamer_core::engine::validate_rules(&self.rules));
         let err_count = self.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         if err_count > 0 {
             self.status_error = true;
@@ -369,47 +443,79 @@ impl RenamerApp {
         }
     }
 
-    fn undo_latest(&mut self) {
+    /// 列出撤销日志（按修改时间新→旧），返回 (路径, 显示标签)
+    fn undo_history(&self) -> Vec<(std::path::PathBuf, String)> {
         let dir = renamer_services::undo::undo_dir();
-        let mut latest: Option<std::path::PathBuf> = None;
+        let mut list: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(dir.as_std_path()) {
             for entry in rd.filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if p.extension().map(|e| e == "ron").unwrap_or(false) {
-                    let m = entry.metadata().ok().and_then(|m| m.modified().ok());
-                    let better = latest.as_ref().map(|l: &std::path::PathBuf| {
-                        let lm = std::fs::metadata(l).ok().and_then(|m| m.modified().ok());
-                        match (m, lm) {
-                            (Some(a), Some(b)) => a > b,
-                            _ => true,
-                        }
-                    });
-                    if better.unwrap_or(true) {
-                        latest = Some(p);
-                    }
+                    let m = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    list.push((p, m));
                 }
             }
         }
-        let Some(path) = latest else {
-            self.status_error = true;
-            self.status_text = "没有找到撤销日志".into();
-            return;
-        };
-        match renamer_services::undo::load_undo_log(&path) {
+        list.sort_by(|a, b| b.1.cmp(&a.1));
+        list.into_iter()
+            .map(|(p, m)| {
+                let dt = chrono::DateTime::<chrono::Local>::from(m);
+                let steps = renamer_services::undo::load_undo_log(&p)
+                    .map(|l| l.steps.len())
+                    .unwrap_or(0);
+                let rolled = renamer_services::undo::load_undo_log(&p)
+                    .map(|l| matches!(l.status, renamer_core::model::LogStatus::RolledBack))
+                    .unwrap_or(false);
+                (
+                    p,
+                    format!(
+                        "{} · {} 步{}",
+                        dt.format("%m-%d %H:%M:%S"),
+                        steps,
+                        if rolled { "（已撤销）" } else { "" }
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn undo_one(&mut self, path: &std::path::Path) {
+        match renamer_services::undo::load_undo_log(path) {
             Ok(mut log) => {
+                if matches!(log.status, renamer_core::model::LogStatus::RolledBack) {
+                    self.status_error = true;
+                    self.status_text = "该日志已撤销过".into();
+                    return;
+                }
                 let (restored, failed) = renamer_core::engine::undo_log(&mut log);
-                let save = renamer_services::undo::save_undo_log(&path, &log);
+                let save = renamer_services::undo::save_undo_log(path, &log);
                 self.rescan();
                 self.recompute_preview();
                 self.status_error = failed > 0 || save.is_err();
-                self.status_text =
-                    format!("撤销完成：恢复 {restored}，失败 {failed}{}", if save.is_err() { "（日志写回失败）" } else { "" });
+                self.status_text = format!(
+                    "撤销完成：恢复 {restored}，失败 {failed}{}",
+                    if save.is_err() { "（日志写回失败）" } else { "" }
+                );
             }
             Err(e) => {
                 self.status_error = true;
                 self.status_text = format!("读取撤销日志失败: {e}");
             }
         }
+    }
+
+    fn undo_latest(&mut self) {
+        let history = self.undo_history();
+        let Some((path, _)) = history.first() else {
+            self.status_error = true;
+            self.status_text = "没有找到撤销日志".into();
+            return;
+        };
+        self.undo_one(&path.clone());
     }
 
     // ------------------------------------------------------------- 预设
@@ -427,6 +533,19 @@ impl RenamerApp {
                         scope: e.scope,
                     })
                     .collect();
+                // 恢复筛选设置（若有）
+                if let Some(f) = pf.filters {
+                    if !f.include.is_empty() {
+                        self.filter_include = f.include.join(";");
+                    }
+                    if !f.exclude.is_empty() {
+                        self.filter_exclude = f.exclude.join(";");
+                    }
+                    self.scan_recursive = f.recursive;
+                    if !self.scan_dir.is_empty() {
+                        self.rescan();
+                    }
+                }
                 self.status_error = false;
                 self.status_text = format!("预设已加载：{} 条规则", self.rules.len());
             }
@@ -438,6 +557,12 @@ impl RenamerApp {
     }
 
     fn save_preset_to(&mut self, path: &Path) {
+        let parse_patterns = |s: &str| -> Vec<String> {
+            s.split([';', ','])
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        };
         let pf = renamer_services::preset::PresetFile {
             name: "GUI 预设".into(),
             rules: self
@@ -450,7 +575,11 @@ impl RenamerApp {
                     comment: n.comment.clone(),
                 })
                 .collect(),
-            filters: None,
+            filters: Some(renamer_services::preset::PresetFilters {
+                include: parse_patterns(&self.filter_include),
+                exclude: parse_patterns(&self.filter_exclude),
+                recursive: self.scan_recursive,
+            }),
         };
         match renamer_services::preset::save_preset(path, &pf) {
             Ok(_) => {
@@ -888,6 +1017,15 @@ fn field_ser_pos(ui: &mut egui::Ui, pos: &mut SerializePosition) -> bool {
 
 impl eframe::App for RenamerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 后台扫描轮询（扫描中定期重绘驱动完成检测）
+        if let Some(task) = &self.scan_task {
+            if !task.done.load(std::sync::atomic::Ordering::Relaxed) {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        self.poll_scan();
+
         // 记录窗口尺寸（供设置持久化）
         let rect = ui.input(|i| i.viewport_rect());
         self.window_size = [rect.width(), rect.height()];
@@ -928,9 +1066,25 @@ impl eframe::App for RenamerApp {
                     if ui.button("▶ 重命名").clicked() {
                         self.rename_marked();
                     }
-                    if ui.button("↩ 撤销").clicked() {
-                        self.undo_latest();
-                    }
+                    // 撤销：下拉显示历史日志（多级撤销）
+                    let history = self.undo_history();
+                    let label = egui::RichText::new("↩ 撤销").color(if history.is_empty() {
+                        ui.visuals().weak_text_color()
+                    } else {
+                        egui::Color32::from_rgb(0x4C, 0xAF, 0x50)
+                    });
+                    ui.menu_button(label, |ui| {
+                        if history.is_empty() {
+                            ui.label("（暂无撤销日志）");
+                            return;
+                        }
+                        for (path, text) in history.iter().take(12) {
+                            if ui.button(text).clicked() {
+                                self.undo_one(path);
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui.button("💾 存预设").clicked() {
                         if let Some(path) = rfd::FileDialog::new()
@@ -1054,7 +1208,10 @@ impl eframe::App for RenamerApp {
                     ui.label("暂无规则，点击「+ 添加规则」");
                 }
                 let mut remove: Option<usize> = None;
+                let mut move_up: Option<usize> = None;
+                let mut move_down: Option<usize> = None;
                 let mut changed = false;
+                let rules_total = self.rules.len();
                 for (i, node) in self.rules.iter_mut().enumerate() {
                     let kind = rule_kind_name(&node.rule);
                     egui::CollapsingHeader::new(format!(
@@ -1085,6 +1242,12 @@ impl eframe::App for RenamerApp {
                                     changed = true;
                                 }
                             }
+                            if i > 0 && ui.small_button("↑").clicked() {
+                                move_up = Some(i);
+                            }
+                            if i + 1 < rules_total && ui.small_button("↓").clicked() {
+                                move_down = Some(i);
+                            }
                             if ui.small_button("🗑").clicked() {
                                 remove = Some(i);
                             }
@@ -1094,6 +1257,14 @@ impl eframe::App for RenamerApp {
                 }
                 if let Some(i) = remove {
                     self.rules.remove(i);
+                    changed = true;
+                }
+                if let Some(i) = move_up {
+                    self.rules.swap(i, i - 1);
+                    changed = true;
+                }
+                if let Some(i) = move_down {
+                    self.rules.swap(i, i + 1);
                     changed = true;
                 }
                 if changed {
@@ -1310,13 +1481,31 @@ impl eframe::App for RenamerApp {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let text = if self.status_error {
-                        egui::RichText::new(&self.status_text)
-                            .color(egui::Color32::from_rgb(0xE5, 0x39, 0x35))
+                    let scanning = self
+                        .scan_task
+                        .as_ref()
+                        .map(|t| !t.done.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(false);
+                    if scanning {
+                        ui.spinner();
+                        if let Some(t) = &self.scan_task {
+                            let n =
+                                t.count.load(std::sync::atomic::Ordering::Relaxed);
+                            let text = egui::RichText::new(format!(
+                                "扫描中… {}（已发现 {n} 项）",
+                                t.dir
+                            ));
+                            ui.label(text);
+                        }
                     } else {
-                        egui::RichText::new(&self.status_text)
-                    };
-                    ui.label(text);
+                        let text = if self.status_error {
+                            egui::RichText::new(&self.status_text)
+                                .color(egui::Color32::from_rgb(0xE5, 0x39, 0x35))
+                        } else {
+                            egui::RichText::new(&self.status_text)
+                        };
+                        ui.label(text);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(format!(
                             "v{} · 共 {} 项",

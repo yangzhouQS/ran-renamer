@@ -3,7 +3,7 @@
 Windows 桌面批量重命名工具（Rust + egui）。GUI 与 CLI 双形态，17 种重命名规则、
 元标签替换、Lua 脚本规则、正则（ReDoS 防护）、嵌套目录由内向外处理、完整撤销日志。
 
-**当前版本：v0.2.0**
+**当前版本：v0.3.0**
 
 ## 功能总览
 
@@ -91,15 +91,13 @@ Cargo workspace，7 个 crate：
 cargo test
 ```
 
-- 引擎管线集成测试 10 项（嵌套撤销 / 冲突序号 / 元标签 / 正则 / 序号 / 作用域 / 保留名 / 日期重排 / 脚本注入）
-- 元标签提取 10 项（音频 lofty / MP4-MOV / AVI / Torrent bencode / Html title / 紧凑日期 / 转写表 / CSV 往返）
+- 31 个集成/单元测试：引擎管线 10 + 元标签 16（MP4/AVI/MKV/Torrent/Html/Office/EXIF/CSV/转写表/哈希流式） + UTF-8 中文安全 4 + 日期 1
 - 多语言界面：不做（设计原则：工具保持简单）
 
 ## Roadmap
 
 - [x] v0.1.0 — 核心闭环：17 规则 / 元标签 / 脚本 / 正则 / 撤销 / 预设 / 树形 / 设置持久化 / 便携包
 - [x] v0.2.0 — 视频元标签（MP4/MOV/AVI 时长+分辨率）、Torrent、Html title、Translit 内置表、CSV 导入导出
-- [ ] v0.3 — MKV/WebM 元标签、Office 文档元标签
-- [ ] 多语言界面：不做（设计原则：工具保持简单）
+- [x] v0.3.0 — MKV/WebM 元标签、Office 文档元标签（docProps）、EXIF 扩展（ISO/光圈/快门/GPS）、异步扫描+进度、规则上移/下移、多级撤销、CLI 过滤、exe 图标+版本资源、UTF-8 中文位置 panic 修复、哈希流式、正则错误提示、Serialize reset`r`n- [ ] v0.4 — 列排序/列宽持久化、BinarySign、UserInput 剪贴板注入`r`n- [ ] 多语言界面：不做（设计原则：工具保持简单）
 
 > 设计原则：工具保持简单易用，不引入 AI 依赖（AI 智能命名建议已从规划中移除）。
