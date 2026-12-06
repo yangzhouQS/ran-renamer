@@ -292,7 +292,7 @@ pub fn apply_replace(stem: &str, r: &ReplaceRule) -> String {
         return stem.to_string();
     }
     let replace_one = |hay: &str, from_end: bool| -> String {
-        match (if from_end { hay.rfind(&r.find) } else { hay.find(&r.find) }) {
+        match if from_end { hay.rfind(&r.find) } else { hay.find(&r.find) } {
             Some(i) => format!("{}{}{}", &hay[..i], r.replace_with, &hay[i + r.find.len()..]),
             None => hay.to_string(),
         }
