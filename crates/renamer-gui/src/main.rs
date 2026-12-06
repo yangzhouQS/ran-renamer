@@ -9,16 +9,71 @@ use renamer_core::meta::{MetaCategory, MetaTag, MetaValue, MetaValues};
 use renamer_core::model::{ApplyTo, Diagnostic, EntryId, FileEntry, RuleNode, Severity};
 use renamer_core::rules::{Rule, SerializePosition};
 use renamer_script::ScriptEngine;
+use std::collections::HashSet;
 use std::path::Path;
 
+/// 应用设置（%APPDATA%\renamer\settings.ron 持久化）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct AppSettings {
+    theme_dark: bool,
+    scan_recursive: bool,
+    scan_include_root: bool,
+    filter_include: String,
+    filter_exclude: String,
+    scan_dir: String,
+    window_size: Option<[f32; 2]>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_dark: true,
+            scan_recursive: false,
+            scan_include_root: false,
+            filter_include: "*".into(),
+            filter_exclude: String::new(),
+            scan_dir: String::new(),
+            window_size: None,
+        }
+    }
+}
+
+impl AppSettings {
+    fn path() -> Option<std::path::PathBuf> {
+        std::env::var("APPDATA")
+            .ok()
+            .map(|base| std::path::PathBuf::from(base).join("renamer").join("settings.ron"))
+    }
+
+    fn load() -> Self {
+        let Some(p) = Self::path() else { return Self::default() };
+        match std::fs::read_to_string(&p) {
+            Ok(s) => ron::from_str(&s).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(s) = ron::to_string(self) {
+            let _ = std::fs::write(&p, s);
+        }
+    }
+}
+
 fn main() -> Result<(), eframe::Error> {
+    let settings = AppSettings::load();
+    let size = settings.window_size.unwrap_or([1280.0, 800.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size(size)
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    let mut app = RenamerApp::new();
+    let mut app = RenamerApp::from_settings(settings);
     if let Some(dir) = std::env::args().nth(1) {
         app.scan_dir = dir;
         app.rescan();
@@ -51,9 +106,37 @@ struct RenamerApp {
     scan_include_root: bool,
     filter_include: String,
     filter_exclude: String,
+    /// 被折叠的目录路径（隐藏其后代）
+    collapsed: HashSet<String>,
+    window_size: [f32; 2],
 }
 
 impl RenamerApp {
+    fn from_settings(s: AppSettings) -> Self {
+        Self {
+            theme_dark: s.theme_dark,
+            scan_recursive: s.scan_recursive,
+            scan_include_root: s.scan_include_root,
+            filter_include: s.filter_include,
+            filter_exclude: s.filter_exclude,
+            scan_dir: s.scan_dir,
+            window_size: s.window_size.unwrap_or([1280.0, 800.0]),
+            ..Self::new()
+        }
+    }
+
+    fn to_settings(&self) -> AppSettings {
+        AppSettings {
+            theme_dark: self.theme_dark,
+            scan_recursive: self.scan_recursive,
+            scan_include_root: self.scan_include_root,
+            filter_include: self.filter_include.clone(),
+            filter_exclude: self.filter_exclude.clone(),
+            scan_dir: self.scan_dir.clone(),
+            window_size: Some(self.window_size),
+        }
+    }
+
     fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -72,6 +155,8 @@ impl RenamerApp {
             scan_include_root: false,
             filter_include: "*".into(),
             filter_exclude: String::new(),
+            collapsed: HashSet::new(),
+            window_size: [1280.0, 800.0],
         }
     }
 
@@ -178,10 +263,26 @@ impl RenamerApp {
         self.previews.iter().find(|p| p.id == id)
     }
 
+    /// 显示顺序：树形（路径字典序，父先于子）+ 折叠过滤 + 文本筛选
     fn filtered_ids(&self) -> Vec<EntryId> {
         let f = self.filter_text.to_lowercase();
-        self.entries
-            .iter()
+        let mut sorted: Vec<&FileEntry> = self.entries.iter().collect();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        sorted
+            .into_iter()
+            .filter(|e| {
+                // 祖先目录被折叠则隐藏
+                let mut anc = e.path.parent();
+                let mut hidden = false;
+                while let Some(p) = anc {
+                    if self.collapsed.contains(&p.to_string()) {
+                        hidden = true;
+                        break;
+                    }
+                    anc = p.parent();
+                }
+                !hidden
+            })
             .filter(|e| {
                 f.is_empty() || e.path.to_string().to_lowercase().contains(&f)
             })
@@ -748,6 +849,10 @@ fn field_ser_pos(ui: &mut egui::Ui, pos: &mut SerializePosition) -> bool {
 
 impl eframe::App for RenamerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 记录窗口尺寸（供设置持久化）
+        let rect = ui.input(|i| i.viewport_rect());
+        self.window_size = [rect.width(), rect.height()];
+
         ui.ctx().set_visuals(if self.theme_dark {
             egui::Visuals::dark()
         } else {
@@ -928,6 +1033,15 @@ impl eframe::App for RenamerApp {
                     self.previews.iter().filter(|p| p.changed).count();
                 let total_marked = self.entries.iter().filter(|e| e.marked).count();
                 ui.label(format!("待重命名: {changed_count} / 勾选: {total_marked}"));
+                if ui.small_button("全选").clicked() {
+                    for e in &mut self.entries { e.marked = true; }
+                }
+                if ui.small_button("反选").clicked() {
+                    for e in &mut self.entries { e.marked = !e.marked; }
+                }
+                if ui.small_button("全不选").clicked() {
+                    for e in &mut self.entries { e.marked = false; }
+                }
             });
             ui.separator();
 
@@ -985,7 +1099,7 @@ impl eframe::App for RenamerApp {
                         self.entries.iter().position(|e| e.id == entry_id)
                     else { return };
                     // 先取只读快照，避免与可变借用冲突
-                    let (path_str, parent_str, old_name, is_dir, size_kb) = {
+                    let (path_str, parent_str, old_name, is_dir, size_kb, depth) = {
                         let e = &self.entries[idx];
                         (
                             e.path.to_string(),
@@ -993,6 +1107,7 @@ impl eframe::App for RenamerApp {
                             e.file_name(),
                             e.is_dir,
                             e.props.size / 1024,
+                            e.depth,
                         )
                     };
                     let selected = self.selected_id == Some(entry_id);
@@ -1015,13 +1130,26 @@ impl eframe::App for RenamerApp {
                             self.entries[idx].marked = m;
                         }
                     });
-                    // 原名（右键菜单）
+                    // 原名（树形缩进 + 折叠按钮 + 右键菜单）
                     row.col(|ui| {
-                        let resp = ui.selectable_label(selected, &old_name);
-                        if resp.clicked() {
-                            self.selected_id = Some(entry_id);
-                        }
-                        resp.context_menu(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(depth as f32 * 16.0);
+                            if is_dir {
+                                let is_collapsed = self.collapsed.contains(&path_str);
+                                let label = if is_collapsed { "▸" } else { "▾" };
+                                if ui.small_button(label).clicked() {
+                                    if is_collapsed {
+                                        self.collapsed.remove(&path_str);
+                                    } else {
+                                        self.collapsed.insert(path_str.clone());
+                                    }
+                                }
+                            }
+                            let resp = ui.selectable_label(selected, &old_name);
+                            if resp.clicked() {
+                                self.selected_id = Some(entry_id);
+                            }
+                            resp.context_menu(|ui| {
                             if ui.button("📁 在资源管理器中显示").clicked() {
                                 let _ =
                                     renamer_platform::shell::open_folder_and_select(&path_str);
@@ -1048,6 +1176,7 @@ impl eframe::App for RenamerApp {
                                 }
                                 ui.close();
                             }
+                            });
                         });
                     });
                     // 新名（预览高亮）
@@ -1090,9 +1219,16 @@ impl eframe::App for RenamerApp {
                     };
                     ui.label(text);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!("共 {} 项", self.entries.len()));
+                        ui.label(format!(
+                            "v{} · 共 {} 项",
+                            env!("CARGO_PKG_VERSION"),
+                            self.entries.len()
+                        ));
                     });
                 });
             });
+    }
+    fn on_exit(&mut self) {
+        self.to_settings().save();
     }
 }

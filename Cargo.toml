@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/renamer-core",
@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "7.0.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
