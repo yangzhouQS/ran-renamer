@@ -14,3 +14,4 @@ eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
 camino.workspace = true
+rfd = "0.15"
