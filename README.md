@@ -3,7 +3,7 @@
 Windows 桌面批量重命名工具（Rust + egui）。GUI 与 CLI 双形态，17 种重命名规则、
 元标签替换、Lua 脚本规则、正则（ReDoS 防护）、嵌套目录由内向外处理、完整撤销日志。
 
-**当前版本：v0.1.0（第一个可用小版本）**
+**当前版本：v0.2.0**
 
 ## 功能总览
 
@@ -14,13 +14,17 @@ Windows 桌面批量重命名工具（Rust + egui）。GUI 与 CLI 双形态，1
 日期重排 / 用户输入 / Lua 脚本
 
 - 每条规则可独立启用/禁用，作用范围可选 **仅文件 / 仅文件夹 / 全部**
-- 规则文本中可用元标签：`<FileName>` `<Size>` `<Width>` `<Height>` `<DateModified>`
-  `<DateTimeOriginal>` `<Title>` `<Artist>` `<Album>` `<Year>` `<Genre>` `<TrackNo>`
-  `<DurationSecs>` `<FileVersion>` `<ProductVersion>` `<ProductName>` 等
-  （`<SHA256>` `<MD5>` 等哈希标签按需提取，大文件较慢）
+- 规则文本中可用元标签：`<FileName>` `<Size>` `<Width>` `<Height>` `<WidthAndHeight>`
+  `<DateModified>` `<DateTimeOriginal>` `<Title>` `<Artist>` `<Album>` `<Year>` `<Genre>`
+  `<TrackNo>` `<DurationSecs>` `<FileVersion>` `<ProductVersion>` `<Tracker>` `<NumFiles>`
+  `<TotalSize>` 等（视频 MP4/MOV 与 AVI 按扩展名自动识别；Torrent/Html 直接读取；
+  `<SHA256>` `<MD5>` 等哈希标签按需提取，大文件较慢）
 - 正则规则基于 fancy-regex，带回溯上限（100 万步），灾难模式不会卡死
 - Lua 脚本规则：默认沙箱（无 io/os/require），指令预算防死循环；
   脚本通过修改全局变量 `new_name` 输出结果
+- 音译转换规则内置 4 张表：俄语→拉丁（ISO 9）、希腊→拉丁、全角→半角、URL Slug
+- CSV 导出/导入：导出工作区列表（原名/新名/大小/类型，UTF-8 BOM Excel 直开）；
+  导入文件路径列表快速填充
 
 ### GUI（renamer-gui.exe）
 
@@ -44,6 +48,7 @@ renamer preview <dir> [--preset f.ron] [--recursive]   预览（不执行）
 renamer rename  <dir> [--preset f.ron] [--recursive]   执行（写撤销日志）
 renamer undo                                           撤销最近一次
 renamer /list <dir>                                    列出文件
+renamer /export <dir> <out.csv> [--preset f.ron]       导出列表 CSV
 renamer --version
 ```
 
@@ -87,13 +92,14 @@ cargo test
 ```
 
 - 引擎管线集成测试 10 项（嵌套撤销 / 冲突序号 / 元标签 / 正则 / 序号 / 作用域 / 保留名 / 日期重排 / 脚本注入）
-- 元标签提取 3 项（音频 lofty / 紧凑日期解析）
+- 元标签提取 10 项（音频 lofty / MP4-MOV / AVI / Torrent bencode / Html title / 紧凑日期 / 转写表 / CSV 往返）
+- 多语言界面：不做（设计原则：工具保持简单）
 
 ## Roadmap
 
 - [x] v0.1.0 — 核心闭环：17 规则 / 元标签 / 脚本 / 正则 / 撤销 / 预设 / 树形 / 设置持久化 / 便携包
-- [ ] v0.2 — 视频元标签（时长/分辨率）、Torrent/Html 元标签、Translit 内置表选择
-- [ ] v0.3 — CSV 导入导出
-- [ ] 多语言界面
+- [x] v0.2.0 — 视频元标签（MP4/MOV/AVI 时长+分辨率）、Torrent、Html title、Translit 内置表、CSV 导入导出
+- [ ] v0.3 — MKV/WebM 元标签、Office 文档元标签
+- [ ] 多语言界面：不做（设计原则：工具保持简单）
 
 > 设计原则：工具保持简单易用，不引入 AI 依赖（AI 智能命名建议已从规划中移除）。

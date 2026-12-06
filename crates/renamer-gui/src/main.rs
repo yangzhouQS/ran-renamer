@@ -220,7 +220,22 @@ impl RenamerApp {
             ("FileVersion", MetaCategory::VersionInfo), ("ProductVersion", MetaCategory::VersionInfo),
             ("ProductName", MetaCategory::VersionInfo), ("CompanyName", MetaCategory::VersionInfo),
             ("FileDescription", MetaCategory::VersionInfo), ("LegalCopyright", MetaCategory::VersionInfo),
+            // 视频（MP4/MOV 与 AVI）
+            ("DurationSecs", MetaCategory::Video), ("Width", MetaCategory::Video),
+            ("Height", MetaCategory::Video), ("WidthAndHeight", MetaCategory::Video),
+            // AVI
+            ("DurationSecs", MetaCategory::Avi), ("Width", MetaCategory::Avi),
+            ("Height", MetaCategory::Avi), ("WidthAndHeight", MetaCategory::Avi),
+            // Torrent
+            ("Name", MetaCategory::Torrent), ("Tracker", MetaCategory::Torrent),
+            ("NumFiles", MetaCategory::Torrent), ("TotalSize", MetaCategory::Torrent),
+            ("PieceLength", MetaCategory::Torrent), ("CreatedBy", MetaCategory::Torrent),
+            ("CreationDate", MetaCategory::Torrent),
+            // Html
+            ("Title", MetaCategory::Html),
         ];
+        // 同名标签映射多类别是刻意的：<DurationSecs> 同时请求 Video/Avi，
+        // extract 按扩展名分流，只有匹配的类别实际产出
         let joined = texts.join(" ");
         for (name, cat) in MAP {
             if joined.contains(&format!("<{name}>")) && !cats.contains(cat) {
@@ -760,8 +775,33 @@ fn edit_rule_ui(ui: &mut egui::Ui, rule: &mut Rule) -> bool {
             changed |= ui.checkbox(&mut r.append, "追加而非替换").changed();
         }
         Rule::Translit(r) => {
+            ui.horizontal(|ui| {
+                ui.label("内置表:");
+                egui::ComboBox::from_id_salt("translit_table")
+                    .selected_text(if r.table_name.is_empty() { "<自定义>" } else { &r.table_name })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(!r.table_name.is_empty(), "<自定义>").clicked() {
+                            // 保持当前 table 不动，仅标记为自定义
+                            r.table_name = String::new();
+                            changed = true;
+                            ui.close();
+                        }
+                        for (name, _desc, table) in renamer_core::translit_tables::builtin_tables() {
+                            if ui.selectable_label(r.table_name == name, name).clicked() {
+                                r.table_name = name.into();
+                                r.table = table;
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+            });
             changed |= ui.checkbox(&mut r.reverse, "反向转换").changed();
-            ui.label(format!("转换表: {}（表内容请用预设文件编辑）", if r.table_name.is_empty() { "<空>" } else { &r.table_name }));
+            ui.label(format!(
+                "映射条数: {}{}",
+                r.table.len(),
+                if r.table_name.is_empty() { "（自定义）" } else { "（内置表）" }
+            ));
         }
         Rule::ReformatDate(r) => {
             changed |= field_text(ui, "输出格式:", &mut r.to_format);
@@ -908,6 +948,66 @@ impl eframe::App for RenamerApp {
                         {
                             self.load_preset(&path);
                             self.recompute_preview();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("📤 CSV 导出").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("CSV 文件", &["csv"])
+                            .set_file_name("renamer-list.csv")
+                            .save_file()
+                        {
+                            let rows: Vec<renamer_services::csv::CsvRow> = self
+                                .entries
+                                .iter()
+                                .map(|e| renamer_services::csv::CsvRow {
+                                    name: e.path.to_string(),
+                                    new_name: self
+                                        .preview_of(e.id)
+                                        .map(|p| p.final_path.to_string())
+                                        .unwrap_or_default(),
+                                    size_bytes: e.props.size,
+                                    is_dir: e.is_dir,
+                                })
+                                .collect();
+                            match renamer_services::csv::export_csv(&path, &rows) {
+                                Ok(_) => {
+                                    self.status_error = false;
+                                    self.status_text =
+                                        format!("已导出 {} 项到 CSV", rows.len());
+                                }
+                                Err(e) => {
+                                    self.status_error = true;
+                                    self.status_text = format!("CSV 导出失败: {e}");
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("📋 CSV 导入").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("CSV 文件", &["csv"])
+                            .pick_file()
+                        {
+                            match renamer_services::csv::import_paths(&path) {
+                                Ok(paths) => {
+                                    let mut added = 0;
+                                    for p in paths {
+                                        if let Some(fe) = make_entry(Path::new(&p), self.next_id) {
+                                            self.next_id += 1;
+                                            self.entries.push(fe);
+                                            added += 1;
+                                        }
+                                    }
+                                    self.recompute_preview();
+                                    self.status_error = false;
+                                    self.status_text =
+                                        format!("CSV 导入：已添加 {added} 项");
+                                }
+                                Err(e) => {
+                                    self.status_error = true;
+                                    self.status_text = format!("CSV 导入失败: {e}");
+                                }
+                            }
                         }
                     }
                     ui.separator();

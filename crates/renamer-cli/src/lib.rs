@@ -38,6 +38,17 @@ pub fn run(args: &[String]) -> i32 {
             cli_pipeline(dir, preset.as_deref(), recursive, execute)
         }
         "undo" => cli_undo(),
+        "/export" => {
+            // /export <dir> <out.csv> [--preset f.ron] [--recursive]
+            let rest = &args[2..];
+            let non_flag: Vec<&String> =
+                rest.iter().filter(|a| !a.starts_with('-')).collect();
+            let dir = non_flag.first().map(|s| s.as_str()).unwrap_or(".");
+            let out = non_flag.get(1).map(|s| s.as_str()).unwrap_or("renamer-list.csv");
+            let preset = flag_value(rest, &["--preset", "/preset"]);
+            let recursive = rest.iter().any(|a| a == "--recursive" || a == "/recursive");
+            cli_export(dir, out, preset.as_deref(), recursive)
+        }
         _ => {
             eprintln!("未知命令: {}", args[1]);
             print_usage();
@@ -52,6 +63,8 @@ fn print_usage() {
     println!("  renamer rename <dir> [--preset f.ron] [--recursive]   执行重命名");
     println!("  renamer undo                                          撤销最近一次");
     println!("  renamer /list <dir>                                   列出文件");
+    println!("  renamer /export <dir> <out.csv> [--preset f.ron]      导出列表 CSV");
+    println!("  renamer --version");
 }
 
 fn flag_value(args: &[String], flags: &[&str]) -> Option<String> {
@@ -207,8 +220,64 @@ fn cli_pipeline(dir: &str, preset: Option<&str>, recursive: bool, execute: bool)
     if fail > 0 { 1 } else { 0 }
 }
 
-fn cli_undo() -> i32 {
-    let dir = renamer_services::undo::undo_dir();
+fn cli_export(dir: &str, out: &str, preset: Option<&str>, recursive: bool) -> i32 {
+    let rules: Vec<RuleNode> = match preset {
+        Some(p) => match renamer_services::preset::load_preset(Path::new(p)) {
+            Ok(pf) => pf
+                .rules
+                .into_iter()
+                .map(|e| RuleNode {
+                    rule: e.rule,
+                    enabled: e.enabled,
+                    comment: e.comment,
+                    scope: e.scope,
+                })
+                .collect(),
+            Err(e) => {
+                eprintln!("预设加载失败: {e}");
+                return 1;
+            }
+        },
+        None => Vec::new(),
+    };
+    let (entries, _) = scan_dir(dir, recursive);
+    if entries.is_empty() {
+        println!("目录为空: {dir}");
+        return 0;
+    }
+    let mut engine = ScriptEngine::new(false);
+    let mut ctx = EngineContext {
+        meta: Some(&meta_fn),
+        script: Some(&mut engine as &mut dyn ScriptExecutor),
+        clipboard_lines: Vec::new(),
+    };
+    let (previews, _) = renamer_core::engine::preview_entries(&entries, &rules, &mut ctx);
+    let rows: Vec<renamer_services::csv::CsvRow> = previews
+        .iter()
+        .map(|p| renamer_services::csv::CsvRow {
+            name: p.old_path.to_string(),
+            new_name: p.final_path.to_string(),
+            size_bytes: entries
+                .iter()
+                .find(|e| e.id == p.id)
+                .map(|e| e.props.size)
+                .unwrap_or(0),
+            is_dir: p.is_dir,
+        })
+        .collect();
+    match renamer_services::csv::export_csv(Path::new(out), &rows) {
+        Ok(_) => {
+            println!("已导出 {} 项 -> {out}", rows.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn cli_undo() -> i32 {    let dir = renamer_services::undo::undo_dir();
     let mut latest: Option<std::path::PathBuf> = None;
     if let Ok(rd) = std::fs::read_dir(dir.as_std_path()) {
         for entry in rd.filter_map(|e| e.ok()) {

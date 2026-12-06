@@ -17,6 +17,8 @@ pub enum MetaCategory {
     Flac,
     Audio,
     Avi,
+    /// MP4/MOV 等通用视频（时长/分辨率）
+    Video,
     Document,
     Html,
     Hash,

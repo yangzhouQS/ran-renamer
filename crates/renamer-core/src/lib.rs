@@ -4,6 +4,7 @@ pub mod model;
 pub mod rules;
 pub mod engine;
 pub mod meta;
+pub mod translit_tables;
 
 pub use camino::Utf8PathBuf;
 pub use engine::*;

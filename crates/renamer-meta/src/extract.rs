@@ -1,6 +1,6 @@
 /* extract.rs — 元标签提取实现
  *
- * 支持：Date / File / Hash / Image / Exif / Audio
+ * 支持：Date / File / Hash / Image / Exif / Audio / Video / Avi / Torrent / Html / VersionInfo
  */
 
 use md5::Md5;
@@ -10,8 +10,21 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+/// 视频类扩展名（Video 与 Avi 类别的自动识别依据）
+fn is_video_ext(path: &Path) -> (bool, bool) {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mp4_like = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "m4a");
+    let avi_like = ext == "avi";
+    (mp4_like, avi_like)
+}
+
 pub fn extract(path: &Path, _is_dir: bool, requested: &[MetaCategory]) -> MetaValues {
     let mut values = MetaValues::new();
+    // 视频扩展名自动识别：请求 Video/Avi 时按扩展名分流
+    let (mp4_like, avi_like) = is_video_ext(path);
     for cat in requested {
         match cat {
             MetaCategory::Date => extract_date(path, &mut values),
@@ -20,6 +33,18 @@ pub fn extract(path: &Path, _is_dir: bool, requested: &[MetaCategory]) -> MetaVa
             MetaCategory::Image => extract_image(path, &mut values),
             MetaCategory::Exif => extract_exif(path, &mut values),
             MetaCategory::Audio => extract_audio(path, &mut values),
+            MetaCategory::Video => {
+                if mp4_like {
+                    crate::video::extract_video(path, &mut values);
+                }
+            }
+            MetaCategory::Avi => {
+                if avi_like {
+                    crate::video::extract_avi(path, &mut values);
+                }
+            }
+            MetaCategory::Torrent => crate::torrent::extract_torrent(path, &mut values),
+            MetaCategory::Html => crate::html::extract_html(path, &mut values),
             _ => {}
         }
     }

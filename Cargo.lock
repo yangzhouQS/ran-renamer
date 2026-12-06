@@ -3428,7 +3428,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "renamer-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "camino",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "renamer-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camino",
  "chrono",
@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "renamer-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camino",
  "eframe",
@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "renamer-meta"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "renamer-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "renamer-core",
  "windows 0.61.3",
@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "renamer-script"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mlua",
  "renamer-core",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "renamer-services"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camino",
  "dunce",
