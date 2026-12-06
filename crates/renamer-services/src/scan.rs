@@ -171,7 +171,6 @@ pub fn scan_directory(
                         parent_id: None,
                         marked: true,
                         props,
-                        ai_risk: 0,
                         state: renamer_core::model::EntryState::Pending,
                     });
                 }
@@ -198,7 +197,6 @@ pub fn scan_directory(
                         parent_id: None,
                         marked: true,
                         props,
-                        ai_risk: 0,
                         state: renamer_core::model::EntryState::Pending,
                     });
                 }
@@ -228,7 +226,6 @@ pub fn scan_directory(
                         created: meta.created().ok(),
                         modified: meta.modified().ok(),
                     },
-                    ai_risk: 0,
                     state: renamer_core::model::EntryState::Pending,
                 },
             );

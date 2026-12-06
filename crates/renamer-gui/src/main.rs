@@ -492,7 +492,6 @@ fn make_entry(p: &std::path::Path, id: EntryId) -> Option<FileEntry> {
             created: meta.created().ok(),
             modified: meta.modified().ok(),
         },
-        ai_risk: 0,
         state: renamer_core::model::EntryState::Pending,
     })
 }

@@ -23,7 +23,6 @@ fn make_entry(path: &str, is_dir: bool, id: u64, depth: u32) -> FileEntry {
         parent_id: None,
         marked: true,
         props: FileProps { size: 100, created: None, modified: None },
-        ai_risk: 0,
         state: renamer_core::model::EntryState::Pending,
     }
 }

@@ -42,7 +42,6 @@ pub struct FileEntry {
     pub parent_id: Option<EntryId>,
     pub marked: bool,
     pub props: FileProps,
-    pub ai_risk: u8,
     pub state: EntryState,
 }
 
